@@ -10,6 +10,8 @@ s=$(cd "$(dirname "$0")/../.." && pwd)/podman-state
 mkdir -p "$s/containers"
 printf '%s\n' "$*" >> "$s/calls"
 printf '%s %s\n' "${HOME-}" "${XDG_RUNTIME_DIR-}" >> "$s/env"
+# run: also keep that call's exact argv, each argument NUL-terminated (calls joins them with spaces).
+if [[ $1 == run ]]; then printf '%s\0' "$@" > "$s/run-argv"; fi
 last=${!#}
 stop_runner() {
     for _ in {1..50}; do [[ -s "$s/runner.pid" ]] && break; sleep 0.1; done

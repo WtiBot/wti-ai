@@ -89,6 +89,17 @@ blocked() { observation "$1"; exit 75; }
 # Every host call is bounded, so a hung host blocks the turn instead of hanging it.
 call_host() { timeout -k 1s 3s "$host" "$@" 2>/dev/null; }
 
+# The runner deadline below depends on GNU timeout: with --preserve-status it reports a signalled
+# runner as 128+signal (143, 137). Other implementations (uutils) report the bare signal (15), which
+# can't be told apart from a runner exiting 15, so accept only a verified GNU binary.
+gnu_timeout=
+for candidate in /usr/bin/gnutimeout /usr/bin/timeout; do
+    executable "$candidate" || continue
+    version=$(env -i PATH=/usr/bin:/bin LC_ALL=C "$candidate" --version </dev/null 2>/dev/null) || continue
+    if [[ ${version%%$'\n'*} == 'timeout (GNU coreutils) '* ]]; then gnu_timeout=$candidate; break; fi
+done
+[[ -n "$gnu_timeout" ]] || blocked 'blocked: GNU timeout unavailable for the runner deadline'
+
 # Snapshot is read-only. Only the subsequent compare-and-admit may reset lastSeen.
 if ! raw=$(call_host snapshot "$worker" "$run" "$turn" "$revision" | head -c 262145) \
     || (( ${#raw} > 262144 )); then
@@ -197,7 +208,7 @@ else
         done
         # --preserve-status: report the runner's own exit (e.g. 74 "container not confirmed gone")
         # even when the deadline fired; the deadline itself is detected from elapsed time below.
-        exec env -i PATH=/usr/bin:/bin LC_ALL=C timeout --preserve-status -k 45s "$turn_seconds" "$runner"
+        exec env -i PATH=/usr/bin:/bin LC_ALL=C "$gnu_timeout" --preserve-status -k 45s "$turn_seconds" "$runner"
     ) <<<"$snapshot" &
     child=$!
     (( cancelled == 0 )) || kill -TERM "$child" 2>/dev/null || true

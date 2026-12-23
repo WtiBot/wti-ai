@@ -25,6 +25,7 @@ class ContainerRunnerSpec extends Specification {
     static final String RUN = 'run-fixture'
     static final String QUEST = 'quest-one'
     static final String TURN = '41000000-0000-4000-8000-000000000001'
+    static final String IMAGE = 'registry.example/worker@sha256:' + ('a' * 64)   // the reviewed, pinned digest
 
     def setup() {
         def source = new File('container-runner').text
@@ -39,7 +40,7 @@ class ContainerRunnerSpec extends Specification {
         Files.setPosixFilePermissions(runtimeDir.toPath(), PosixFilePermissions.fromString('rwx------'))
         file("root/var/lib/wtibot/locks/${WORKER}.runner.lock").text = ''
         mode("root/var/lib/wtibot/locks/${WORKER}.runner.lock", 'rw-r--r--')
-        file("root/etc/wtibot/workers/${WORKER}.conf").text = 'IMAGE=registry.example/worker@sha256:' + ('a' * 64) + '\n'
+        file("root/etc/wtibot/workers/${WORKER}.conf").text = 'IMAGE=' + IMAGE + '\n'
         mode("root/etc/wtibot/workers/${WORKER}.conf", 'rw-r--r--')
         file("root/var/lib/wtibot/runs/${RUN}.quest").text = QUEST + '\n'
         ['creds', 'work'].each {
@@ -58,6 +59,48 @@ class ContainerRunnerSpec extends Specification {
         result.code == 10
         containers().isEmpty()
         calls().any { it.startsWith('run ') }
+    }
+
+    def 'the worker container gets the reviewed argv: no network, no pull, pinned digest, only its own mounts and env'() {
+        given:
+        if (networkSetting) file("root/etc/wtibot/workers/${WORKER}.conf") << networkSetting + '\n'
+        def uid = ['id', '-u'].execute().text.trim()
+        def gid = ['id', '-g'].execute().text.trim()
+        def creds = file("root/var/lib/wtibot/creds/$WORKER").path
+        def work = file("root/var/lib/wtibot/work/$WORKER").path
+
+        when:
+        def result = run()
+        def argv = runArgv()
+        def pairs = [argv, argv.drop(1)].transpose()
+
+        then:
+        result.code == 10
+        calls().count { it.startsWith('run ') } == 1
+        argv == ['run', '--rm', '-i',
+                 '--name', "wtibot-$WORKER-${TURN.take(8)}",
+                 '--userns=keep-id', '--user', "$uid:$gid", '--cap-drop=ALL', '--security-opt=no-new-privileges',
+                 '--network=none', '--pull=never',
+                 '--pids-limit=512', '--memory=4g', '--cpus=2',
+                 '--read-only', '--tmpfs', '/tmp:rw,size=512m',
+                 '-v', "$creds:/run/wtibot/creds:ro",
+                 '-v', "$work:/work:rw", '-w', '/work',
+                 '-e', "WTIBOT_WORKER=$WORKER", '-e', "WTIBOT_TURN=$TURN",
+                 IMAGE]*.toString()
+        argv.findAll { it.startsWith('--network') || it.startsWith('--net=') } == ['--network=none']
+        argv.findAll { it.startsWith('--pull') } == ['--pull=never']
+        argv.findAll { it.contains('@sha256:') } == [IMAGE]
+        argv.last() == IMAGE
+        pairs.findAll { it[0] == '-v' }*.get(1) == ["$creds:/run/wtibot/creds:ro", "$work:/work:rw"]*.toString()
+        file("root/var/lib/wtibot/creds/$WORKER").list() as List == []
+        argv.findAll { it.startsWith('--security-opt') } == ['--security-opt=no-new-privileges']
+        !argv.any { it == '--privileged' || it.startsWith('--cap-add') || it.startsWith('--device') ||
+                    it.startsWith('--mount') || it.startsWith('--volume') || it.startsWith('--env') ||
+                    it.startsWith('--userns=host') || it.startsWith('--pid=') || it.startsWith('--ipc=') }
+        pairs.findAll { it[0] == '-e' }*.get(1) == ["WTIBOT_WORKER=$WORKER", "WTIBOT_TURN=$TURN"]*.toString()
+
+        where:
+        networkSetting << [null, 'NETWORK=none']
     }
 
     def 'a stop before the container starts means it never starts (143)'() {
@@ -344,6 +387,11 @@ class ContainerRunnerSpec extends Specification {
     private List<String> calls() {
         def f = file('root/podman-state/calls')
         f.exists() ? f.readLines('UTF-8') : []
+    }
+    // run's exact argv as the fake podman recorded it (NUL-terminated, so no argument boundary is lost).
+    private List<String> runArgv() {
+        def f = file('root/podman-state/run-argv')
+        f.exists() ? (new String(f.bytes, 'UTF-8').split('\u0000', -1) as List).dropRight(1) : []
     }
     private void marker(String name) { file("root/podman-state/$name").createNewFile() }
     private void dirs(String... names) { names.each { file(it).mkdirs() } }
