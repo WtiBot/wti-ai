@@ -95,8 +95,11 @@ work="$root/var/lib/wtibot/work/$worker"
 private_dir "$creds" && private_dir "$work" || exit 64
 
 # Rootless podman runs as wti-bot itself; docker group membership would be root-equivalent.
+# It is the program that enforces the container's isolation, so it must be a protected install like
+# every other helper: root-owned, not group/world writable, not a link, in root-owned folders.
 runtime="$root/usr/bin/podman"
 [[ -x "$runtime" ]] || exit 69
+protected_file "$runtime" || exit 64
 
 # One container per worker at a time. Hold a per-worker lock from this check until the container
 # has ended, so two runner invocations (with or without the launcher) can't both pass the check and

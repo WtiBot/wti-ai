@@ -163,6 +163,18 @@ class ContainerRunnerSpec extends Specification {
         containers().isEmpty()
     }
 
+    def 'a podman that is a link or writable by others is refused (64) and never run'() {
+        given:
+        mode('root/usr/bin/podman', 'rwxrwxrwx')
+
+        when:
+        def result = run()
+
+        then:
+        result.code == 64
+        calls().isEmpty()
+    }
+
     private Map run() { finish(start()) }
 
     private Process start(String assigned = QUEST) {

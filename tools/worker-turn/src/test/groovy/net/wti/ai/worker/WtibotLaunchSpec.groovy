@@ -140,6 +140,10 @@ MAX_TURNS=3
         'empty'       | ''
         'an array'    | '[1,2]'
         'bad carry'   | '{"state":"done","unresolved":"junk"}'
+        'no turn'     | '{"state":"checking-in"}'
+        'no state'    | '{"turn":"t1","detail":"x"}'
+        'odd state'   | '{"state":"paused","turn":"t1"}'
+        'empty turn'  | '{"state":"checking-in","turn":""}'
     }
 
     def 'a symlinked agent lock refuses (64) and never touches what it points at'() {
