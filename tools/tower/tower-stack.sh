@@ -252,11 +252,26 @@ ci_account() {
 # ci_key: add ci_line to wti-ci's authorized_keys unless already there. If the same key is already
 # authorized with other options (or none), stop: adding a second, restricted line wouldn't restrict it.
 ci_key() {
-    local home ssh_dir ak
-    home=$(getent passwd "$ci_user" | cut -d: -f6); home=${home:-/home/$ci_user}
-    ssh_dir=$home/.ssh ak=$ssh_dir/authorized_keys
+    local home ssh_dir ak cuid p
+    home=/home/$ci_user ssh_dir=/home/$ci_user/.ssh ak=/home/$ci_user/.ssh/authorized_keys
+    # The key goes only into wti-ci's own home: /home/wti-ci, a real folder owned by wti-ci and
+    # writable by nobody else, likewise .ssh and authorized_keys. Anything else (a home of /root
+    # or another user's folder, a symlink, a foreign owner) stops before root writes a key there.
+    if id -u "$ci_user" >/dev/null 2>&1; then
+        cuid=$(id -u "$ci_user")
+        p=$(getent passwd "$ci_user" | cut -d: -f6)
+        [[ $p == "$home" ]] || die "$ci_user's home is $p; expected $home. Not changed; review it by hand."
+        for p in "$home" "$ssh_dir" "$ak"; do
+            [[ -e $p || -L $p ]] || continue
+            [[ ! -L $p ]] || die "$p is a symlink; review it by hand."
+            [[ $(stat -c %u -- "$p") == "$cuid" ]] || die "$p is not owned by $ci_user; review it by hand."
+            (( ( 8#$(stat -c %a -- "$p") & 8#022 ) == 0 )) || die "$p is writable by others; review it by hand."
+        done
+        [[ -d $home ]] || die "$home is missing or not a folder; review it by hand."
+        [[ ! -e $ssh_dir || -d $ssh_dir ]] || die "$ssh_dir is not a folder; review it by hand."
+    fi
     if [[ -e $ak ]]; then
-        [[ -f $ak && ! -L $ak && ! -L $ssh_dir ]] || die "$ak or its folder is not a regular file/folder; review it by hand."
+        [[ -f $ak ]] || die "$ak is not a regular file; review it by hand."
         if grep -qxF -- "$ci_line" "$ak"; then say "ok: the CI key is already authorized, restricted to $ci_source"; return; fi
         if awk -v b="$ci_blob" '{ for (i = 1; i <= NF; i++) if ($i == b) f = 1 } END { exit !f }' "$ak"; then
             die "That key is already in $ak with other options; refusing to add a second line. Review it by hand."
@@ -413,8 +428,11 @@ metrics() {
         if (( ${#want[@]} )); then
             # Keep new services from starting at install time, before they are bound to localhost.
             # An existing policy-rc.d belongs to someone else: stop rather than replace or remove it.
-            [[ ! -e $policy_rc ]] || die "$policy_rc already exists; remove or review it first."
-            made_policy=1   # set first, so a partly written file is still removed on failure
+            # Any existing entry, a dangling symlink included, stops the run. The file is created
+            # exclusively (noclobber: O_EXCL), so it is ours once that succeeds.
+            [[ ! -e $policy_rc && ! -L $policy_rc ]] || die "$policy_rc already exists; remove or review it first."
+            ( set -C; : > "$policy_rc" ) 2>/dev/null || die "$policy_rc could not be created exclusively; review it first."
+            made_policy=1   # ours from here, so a partly written file is still removed on failure
             printf '#!/bin/sh\nexit 101\n' > "$policy_rc"; chmod 0755 "$policy_rc"
         fi
     fi

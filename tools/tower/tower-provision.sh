@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Provision the installed Ubuntu 26.10 build host from its configured APT sources.
 set -euo pipefail
-export LC_ALL=C
+# Root runs this: use the system PATH only, never the caller's.
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 usage() {
     cat <<'HELP'
