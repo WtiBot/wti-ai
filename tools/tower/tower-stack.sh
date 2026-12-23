@@ -15,7 +15,7 @@ umask 022
 
 usage() {
     cat <<'HELP'
-Usage: bash tower-stack.sh [--dry-run | --apply] [--accounts-only] [--with-jdk21]
+Usage: bash tower-stack.sh [--dry-run | --apply] [--accounts-only | --worker-runtime | --check-worker-runtime] [--with-jdk21]
                           [--adoptium-suite NAME]
                           [--ci-ssh-public-key FILE --ci-ssh-allow-from SOURCE]
        bash tower-stack.sh --help
@@ -45,6 +45,13 @@ What --apply does, each step skipped when already done:
 
 --accounts-only does steps 1, 1b and 2 only: no apt update, packages or services.
 
+--worker-runtime limits the run to accounts, worker subids, linger and runtime checks.
+  Use --apply to enable the worker user manager and verify local rootless Podman.
+  With no CI key/source, the CI login is outside scope.
+--check-worker-runtime audits existing state as root; incompatible with --apply.
+  It never runs local Podman (which can initialize storage). An already-active
+  worker Podman API allows a read-only info query; otherwise exit 3 = unverified.
+
 Not done here (later stages, printed at the end): Tailscale, the Watcher, the
 wtibot-launch install (not yet approved by James), the Android SDK.
 HELP
@@ -60,7 +67,7 @@ step() {
 
 user=wti-bot
 ci_user=wti-ci
-ci_key_file= ci_source= accounts_only=0 ci_line= ci_blob=
+ci_key_file= ci_source= accounts_only=0 runtime_mode= ci_line= ci_blob=
 range_size=65536
 policy_rc=/usr/sbin/policy-rc.d
 units=() made_policy=0
@@ -188,15 +195,20 @@ check_account() {
     (( gid >= 1000 && gid < 60000 )) || die "$u's primary gid is $gid; expected a private group (1000-59999)."
     primary=$(id -gn "$u")
     [[ $primary == "$u" ]] || die "$u's primary group is $primary; expected its own group $u."
-    extra=$(id -nG "$u" | tr ' ' '\n' | grep -vx "$primary" | paste -sd' ' -) || true
-    [[ -z $extra ]] || die "$u is also in: $extra. Remove those groups by hand first."
+    local groups sudo_report sudo_rc=0
+    groups=$(id -nG "$u") || die "Cannot determine groups for $u."
+    extra=$(printf '%s\n' "$groups" | tr ' ' '\n' | grep -vx "$primary" | paste -sd' ' -) || true
+    [[ -z $extra ]] || die "$u is also in: $extra. Review this account separately; no groups were changed."
     shell=$(getent passwd "$u" | cut -d: -f7)
     for s in "$@"; do [[ $shell == "$s" ]] && ok=1; done
     (( ok )) || die "$u has shell $shell; expected one of: $*. Not changed; fix it by hand."
     # No admin rights by any route: a sudoers rule can name the user directly, without a group.
     if (( EUID == 0 )) && command -v sudo >/dev/null; then
-        sudo -n -l -U "$u" 2>/dev/null | grep -q 'is not allowed to run sudo' ||
-            die "$u has sudo rights (see: sudo -l -U $u). Remove them by hand first."
+        sudo_report=$(sudo -n -l -U "$u" 2>&1) || sudo_rc=$?
+        if (( sudo_rc > 1 )) || [[ $sudo_report == *$'\n'* ||
+              $sudo_report != "User $u is not allowed to run sudo on "* ]]; then
+            die "Cannot verify sudo denial for $u; review sudo -l -U $u."
+        fi
     elif command -v sudo >/dev/null; then
         say "note: run as root to check that $u has no sudo rights"
     fi
@@ -335,14 +347,16 @@ ci_key() {
         [[ -f $ak ]] || die "$ak is not a regular file; review it by hand."
         # Look at every line holding this key first: any line other than the exact restricted one
         # (unrestricted, other source, other options) stops, even if the exact line is there too.
-        # awk exits 0 = only the exact line, 1 = key not present, 2 = present with other options (2 is also awk's read error, so that stops too).
-        local found=0
-        as_ci awk -v b="$ci_blob" -v want="$ci_line" '
+        # Keep read errors separate from the key classification.
+        local found
+        found=$(as_ci awk -v b="$ci_blob" -v want="$ci_line" '
             { for (i = 1; i <= NF; i++) if ($i == b) { if ($0 == want) e = 1; else o = 1 } }
-            END { exit (o ? 2 : (e ? 0 : 1)) }' "$ak" || found=$?
-        (( found != 2 )) || die "That key is already in $ak with other options (or $ak could not be read); refusing to go on. Review it by hand."
-        if (( found == 0 )); then say "ok: the CI key is already authorized, restricted to $ci_source"; return; fi
+            END { print (o ? "conflict" : (e ? "exact" : "absent")) }' "$ak") ||
+            die "Cannot read $ak as $ci_user."
+        [[ $found == exact || $found == absent ]] || die "Conflicting authorization in $ak; review it by hand."
+        if [[ $found == exact ]]; then say "ok: the CI key is already authorized, restricted to $ci_source"; return; fi
     fi
+    [[ ${1:-} != require-existing ]] || die "Existing $ci_user has no matching restricted key; review it without changing it."
     if [[ $mode == --dry-run ]]; then say "would: add the CI key to $ak, restricted to $ci_source, no PTY or forwarding"; return; fi
     [[ ! -L $ssh_dir ]] || die "$ssh_dir is a symlink; review it by hand."
     say "+ add the CI key to $ak (restricted to $ci_source)"
@@ -390,6 +404,42 @@ linger() {
             podman info --format 'podman {{.Version.Version}}, cgroups {{.Host.CgroupsVersion}}, rootless {{.Host.Security.Rootless}}'); then
         say "note: podman info failed as $user; see: sudo -u $user XDG_RUNTIME_DIR=/run/user/$uid podman info"
     fi
+}
+
+# Runtime-only paths preflight existing identities before any account or unit write.
+runtime_identity() {
+    local u=$1 record home uid
+    shift
+    if ! id -u "$u" >/dev/null 2>&1; then
+        [[ ! -e /home/$u && ! -L /home/$u ]] && ! getent group "$u" >/dev/null ||
+            die "Home or group already exists for missing login $u; review it."
+        [[ $runtime_mode != check ]] || die "Missing account $u."
+        return
+    fi
+    record=$(getent -s files passwd "$u") || die "Expected a local account for $u."
+    home=$(cut -d: -f6 <<< "$record")
+    uid=$(id -u "$u")
+    [[ $(cut -d: -f3 <<< "$record") == "$uid" ]] || die "Local identity mismatch for $u."
+    [[ $home == "/home/$u" && -d $home && ! -L $home && $(stat -c %u "$home") == "$uid" ]] ||
+        die "Unexpected home or owner for $u; review it."
+    [[ $(passwd -S "$u" | awk '{print $2}') == L ]] || die "Expected locked account $u; review it."
+    check_account "$u" "$@"
+}
+
+# Runtime diagnostics are also available directly to operators.
+worker_diagnostic() {
+    local dir
+    dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+    bash "$dir/worker-runtime.sh" "$1" "$user"
+}
+
+enable_worker_runtime() {
+    local uid unit
+    uid=$(id -u "$user")
+    unit="user@$uid.service"
+    [[ -f /var/lib/systemd/linger/$user ]] || loginctl enable-linger "$user"
+    systemctl is-active --quiet "$unit" || systemctl start "$unit"
+    worker_diagnostic --verify-local
 }
 
 # Install PACKAGES the way stage 1 does: simulate first and refuse upgrades or removals.
@@ -657,6 +707,7 @@ LATER
 
 main() {
     mode=--dry-run with_jdk21=0
+    local suite_override=0
     # shellcheck source=/dev/null
     adoptium_suite=$( . /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-}")
     while (( $# )); do
@@ -665,21 +716,59 @@ main() {
             --dry-run|--apply) mode=$1 ;;
             --with-jdk21) with_jdk21=1 ;;
             --accounts-only) accounts_only=1 ;;
+            --worker-runtime|--check-worker-runtime)
+                [[ -z $runtime_mode ]] || die 'Choose only one worker-runtime mode.'
+                accounts_only=1
+                if [[ $1 == --worker-runtime ]]; then runtime_mode=setup; else runtime_mode=check; fi ;;
             --ci-ssh-public-key) [[ -n ${2:-} ]] || { usage >&2; exit 2; }; ci_key_file=$2; shift ;;
             --ci-ssh-allow-from) [[ -n ${2:-} ]] || { usage >&2; exit 2; }; ci_source=$2; shift ;;
             --adoptium-suite)
                 [[ ${2:-} =~ ^[a-z]{3,20}$ ]] || { printf 'Bad --adoptium-suite\n' >&2; exit 2; }
-                adoptium_suite=$2; shift ;;
+                adoptium_suite=$2; suite_override=1; shift ;;
             *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
         esac
         shift
     done
+    if [[ -n $runtime_mode ]]; then
+        (( ! with_jdk21 && ! suite_override )) || die 'Worker-runtime modes exclude package options.'
+        [[ $runtime_mode != check || $mode != --apply ]] || die 'The runtime check cannot use --apply.'
+        (( EUID == 0 )) || die 'Run worker-runtime modes with sudo to verify account ownership and locked passwords.'
+    fi
+    if [[ -n $runtime_mode ]]; then
+        local diag_dir
+        diag_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+        [[ -r $diag_dir/worker-runtime.sh ]] || die 'Install worker-runtime.sh alongside tower-stack.sh from the same reviewed revision.'
+    fi
     [[ $adoptium_suite =~ ^[a-z]{3,20}$ ]] || die 'Cannot tell the Ubuntu codename for the Adoptium repo; pass --adoptium-suite.'
     validate_ci_inputs   # before any change, in both modes
     check_system
     if [[ $mode == --apply ]]; then
         (( EUID == 0 )) || die 'Use: sudo bash ./tower-stack.sh --apply'
         (( accounts_only )) || apt-get --error-on=any update
+    fi
+    if [[ -n $runtime_mode ]]; then
+        root_only /home
+        [[ -d /home && ! -L /home ]] || die '/home must be a real directory.'
+        runtime_identity "$user" /usr/sbin/nologin /bin/false
+        if [[ -n $ci_key_file ]]; then
+            runtime_identity "$ci_user" /bin/bash /usr/bin/bash /bin/sh
+            if id -u "$ci_user" >/dev/null 2>&1; then ci_key require-existing; fi
+        fi
+        if [[ $runtime_mode == check ]]; then
+            account  # dry-run only; also checks for unexpected worker SSH authorization
+            has_range /etc/subuid && has_range /etc/subgid || die 'Missing or unsafe worker subordinate ID ranges.'
+            worker_diagnostic --check
+            return
+        fi
+        account
+        ci_account
+        subids
+        if [[ $mode == --dry-run ]]; then
+            say 'would: enable worker linger, start its user manager if needed, verify D-Bus and local rootless Podman'
+        else
+            enable_worker_runtime
+        fi
+        return
     fi
     say "Mode: $mode$( (( accounts_only )) && printf ' (accounts only: no packages or services)')"
     account
