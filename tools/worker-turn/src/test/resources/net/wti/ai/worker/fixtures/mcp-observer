@@ -1,6 +1,7 @@
 #!/bin/bash
-# REPORTER that drives the real log-mcp runner ($WTI_TEST_LOG_MCP) over stdio JSON-RPC,
-# with the fake curl above on PATH, so no network or real grant is involved.
+# REPORTER that drives the real log-mcp runner over stdio JSON-RPC, with the fake curl above on
+# PATH, so no network or real grant is involved. The gate starts reporters with an empty
+# environment, so the runner's path comes from the log-mcp-path file the spec writes.
 set -euo pipefail
 d=$(dirname "$0")
 IFS= read -r report
@@ -11,7 +12,7 @@ result=$(
         '{"jsonrpc":"2.0","method":"notifications/initialized"}'
     jq -cn --arg op "$1" --arg msg "$report" \
       '{jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"record_log_report",arguments:{operationId:$op,text:$msg}}}'
-  } | "$WTI_TEST_LOG_MCP" https://127.0.0.1:43111 "$d/fixture-ca" fixture-owner fixture-namespace \
+  } | "$(<"$d/log-mcp-path")" https://127.0.0.1:43111 "$d/fixture-ca" fixture-owner fixture-namespace \
           fixture-root fixture-member 42000000-0000-4000-8000-000000000001 3<"$d/synthetic-token"
 )
 jq -se --arg op "$1" 'length == 2 and (.[1].result | .isError == false and

@@ -1,0 +1,203 @@
+package net.wti.ai.worker
+
+import groovy.json.JsonOutput
+import spock.lang.Specification
+import spock.lang.TempDir
+import spock.lang.Timeout
+
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.TimeUnit
+
+/**
+ * Drives a copy of the real {@code tools/worker-turn/container-runner} against a fake podman
+ * (fixture {@code podman}). The copy has only its {@code root=''} and {@code trusted_uid=0} lines
+ * rewritten: a temp root for /etc/wtibot, /var/lib/wtibot and /usr/bin/podman, and the test account
+ * as a trusted owner. It checks the exit codes the gate relies on, and that a stop at any moment
+ * (before the container starts, while its client is starting, while it runs, or with podman stuck)
+ * leaves no container running or reports that it can't confirm that (74).
+ */
+@Timeout(value = 90, unit = TimeUnit.SECONDS)
+class ContainerRunnerSpec extends Specification {
+    @TempDir Path dir
+    static final String WORKER = 'worker-one'
+    static final String RUN = 'run-fixture'
+    static final String QUEST = 'quest-one'
+    static final String TURN = '41000000-0000-4000-8000-000000000001'
+
+    def setup() {
+        def source = new File('container-runner').text
+        def copy = source.replaceFirst(/(?m)^root=''$/, "root='${file('root').path}'")
+                         .replaceFirst(/(?m)^trusted_uid=0$/, "trusted_uid=${['id', '-u'].execute().text.trim()}")
+        assert copy != source
+        file('container-runner').text = copy
+        mode('container-runner', 'rwx------')
+        dirs 'root/etc/wtibot/workers', 'root/var/lib/wtibot/runs', 'root/usr/bin', 'root/podman-state'
+        file("root/etc/wtibot/workers/${WORKER}.conf").text = 'IMAGE=registry.example/worker@sha256:' + ('a' * 64) + '\n'
+        mode("root/etc/wtibot/workers/${WORKER}.conf", 'rw-r--r--')
+        file("root/var/lib/wtibot/runs/${RUN}.quest").text = QUEST + '\n'
+        ['creds', 'work'].each {
+            dirs "root/var/lib/wtibot/$it/$WORKER"
+            mode("root/var/lib/wtibot/$it/$WORKER", 'rwx------')
+        }
+        file('root/usr/bin/podman').text = getClass().getResource('fixtures/podman').getText('UTF-8')
+        mode('root/usr/bin/podman', 'rwx------')
+    }
+
+    def 'the worker result passes through and no container is left'() {
+        when:
+        def result = run()
+
+        then:
+        result.code == 10
+        containers().isEmpty()
+        calls().any { it.startsWith('run ') }
+    }
+
+    def 'a stop before the container starts means it never starts (143)'() {
+        given:
+        marker 'signal-on-ps'
+
+        when:
+        def result = run()
+
+        then:
+        result.code == 143
+        !calls().any { it.startsWith('run ') }
+        containers().isEmpty()
+    }
+
+    def 'a stop that lands while the client is starting stops the container and confirms it gone (startup race)'() {
+        given:
+        marker 'signal-on-run'
+
+        when:
+        def result = run()
+
+        then:
+        result.code == 143
+        calls().any { it.startsWith('stop ') }
+        containers().isEmpty()
+    }
+
+    def 'a stop while the worker runs stops the container and confirms it gone'() {
+        given:
+        marker 'run-sleep'
+
+        when:
+        def process = start()
+        waitFor { !containers().isEmpty() }
+        process.destroy()   // TERM
+        def result = finish(process)
+
+        then:
+        result.code == 143
+        calls().any { it.startsWith('stop ') }
+        containers().isEmpty()
+    }
+
+    def 'if podman cannot stop or remove the container, the runner says it is not confirmed gone (74)'() {
+        given:
+        marker 'run-sleep'
+        marker 'stuck'
+
+        when:
+        def process = start()
+        waitFor { !containers().isEmpty() }
+        process.destroy()
+        def result = finish(process)
+
+        then:
+        result.code == 74
+        result.output.contains('could not confirm container')
+        !containers().isEmpty()
+    }
+
+    def 'a container left from an earlier turn refuses the next one (73)'() {
+        given:
+        file("root/podman-state/containers/wtibot-${WORKER}-41000000").with { parentFile.mkdirs(); text = '' }
+
+        when:
+        def result = run()
+
+        then:
+        result.code == 73
+        !calls().any { it.startsWith('run ') }
+    }
+
+    def 'a symlinked runner lock refuses (64) and its target is untouched'() {
+        given:
+        file('target').text = 'evidence\n'
+        Files.createSymbolicLink(file("root/var/lib/wtibot/runs/${WORKER}.runner.lock").toPath(), file('target').toPath())
+
+        when:
+        def result = run()
+
+        then:
+        result.code == 64
+        file('target').text == 'evidence\n'
+    }
+
+    def 'a worker exit the launcher could misread is reported as 70'() {
+        given:
+        file('root/podman-state/run-exit').text = '75'
+
+        when:
+        def result = run()
+
+        then:
+        result.code == 70
+    }
+
+    private Map run() { finish(start()) }
+
+    private Process start() {
+        def snapshot = JsonOutput.toJson([version: 1, workerId: WORKER, runId: RUN, turnId: TURN, revision: 'c' * 40,
+            checkedAt: 0, messages: [], assignments: [[questId: QUEST, ownerId: WORKER, summary: 's', state: 'ready']],
+            waitingOnMe: []])
+        def process = new ProcessBuilder('/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', '/bin/bash', file('container-runner').path)
+                .redirectErrorStream(true).redirectOutput(file('output')).start()
+        file('root/podman-state/runner.pid').text = process.pid().toString()
+        process.outputStream.withWriter { it << snapshot }
+        process
+    }
+
+    private Map finish(Process process) {
+        try {
+            assert process.waitFor(60, TimeUnit.SECONDS): 'runner fixture timed out'
+            return [code: process.exitValue(), output: file('output').getText('UTF-8')]
+        } finally {
+            if (process.isAlive()) {
+                def children = process.toHandle().descendants().toList()
+                process.destroyForcibly()
+                children.reverseEach { it.destroyForcibly() }
+            }
+            // stop any fake container client still sleeping
+            process.toHandle().descendants().each { it.destroyForcibly() }
+        }
+    }
+
+    private static void waitFor(Closure<Boolean> condition) {
+        def by = System.currentTimeMillis() + 10_000
+        while (!condition()) {
+            assert System.currentTimeMillis() < by: 'condition not met in time'
+            sleep 50
+        }
+    }
+
+    private List<String> containers() {
+        def d = file('root/podman-state/containers')
+        d.exists() ? (d.list() as List) : []
+    }
+    private List<String> calls() {
+        def f = file('root/podman-state/calls')
+        f.exists() ? f.readLines('UTF-8') : []
+    }
+    private void marker(String name) { file("root/podman-state/$name").createNewFile() }
+    private void dirs(String... names) { names.each { file(it).mkdirs() } }
+    private File file(String name) { dir.resolve(name).toFile() }
+    private void mode(String name, String perms) {
+        Files.setPosixFilePermissions(file(name).toPath(), PosixFilePermissions.fromString(perms))
+    }
+}

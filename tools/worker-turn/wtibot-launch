@@ -104,7 +104,13 @@ done
 # Hold an exclusive lock for the whole launch, so two launches of the same agent can't run turns
 # side by side or overwrite each other's registrar record.
 mkdir -p -- "$state/registrar" "$state/runs"
-exec {lock}>"$state/registrar/$agent.lock"
+# The lock file is opened for append, so it is never truncated, and a symlink (dangling or not) or
+# anything but a regular file there stops the launch: opening must never follow a link onto the
+# registrar record or another file and erase evidence the checks below depend on.
+lockfile="$state/registrar/$agent.lock"
+[[ ! -L "$lockfile" && ( ! -e "$lockfile" || -f "$lockfile" ) ]] ||
+    die "lock $lockfile is a symlink or not a regular file; review it by hand" 79
+exec {lock}>>"$lockfile"
 flock -n "$lock" || die "agent $agent is already running; see $state/registrar/$agent.json" 73
 
 # --- Run identity and quest binding ----------------------------------------------------------

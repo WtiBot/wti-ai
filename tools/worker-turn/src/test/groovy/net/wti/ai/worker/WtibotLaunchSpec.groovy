@@ -138,6 +138,24 @@ MAX_TURNS=3
         'bad carry'   | '{"state":"done","unresolved":"junk"}'
     }
 
+    def 'a symlinked agent lock refuses (79) and never truncates what it points at'() {
+        given:
+        def registrar = file("root/var/lib/wtibot/registrar/${AGENT}.json")
+        registrar.parentFile.mkdirs()
+        def evidence = '{"state":"checking-in","turn":"t-evidence","runId":"r","detail":""}'
+        registrar.text = evidence
+        Files.createSymbolicLink(file("root/var/lib/wtibot/registrar/${AGENT}.lock").toPath(), registrar.toPath())
+
+        when:
+        def result = launch()
+
+        then:
+        result.code == 79
+        result.output.contains('is a symlink')
+        registrar.text == evidence
+        !file('checkins').exists()
+    }
+
     private Map launch(String... extra) { finish(start(extra)) }
 
     private Process start(String... extra) {

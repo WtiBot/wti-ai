@@ -245,6 +245,7 @@ class WorkerTurnCheckInSpec extends Specification {
         assert file('synthetic-token').setWritable(true, true)
         script 'curl'          // fake transport: answers like the report endpoint
         script 'mcp-observer'  // drives the real log-mcp runner with the fake curl on PATH
+        file('log-mcp-path').text = System.getenv('WTI_TEST_LOG_MCP')
         snapshot(TURN_A, REV_A, 'quest-old', 'old message')
 
         when:

@@ -1,0 +1,38 @@
+#!/bin/bash
+# Fake podman for the container-runner spec. Keeps "containers" as files under podman-state/ next to
+# the temp root, records every call, and plays a worker container for `run`.
+# Markers in podman-state/: signal-on-ps / signal-on-run (stop the runner at that moment, by the pid
+# in runner.pid), run-exit (the worker's exit code), run-sleep (the worker waits to be stopped),
+# stuck (stop, kill and rm fail and the container stays).
+set -euo pipefail
+s=$(cd "$(dirname "$0")/../.." && pwd)/podman-state
+mkdir -p "$s/containers"
+printf '%s\n' "$*" >> "$s/calls"
+last=${!#}
+stop_runner() {
+    for _ in {1..50}; do [[ -s "$s/runner.pid" ]] && break; sleep 0.1; done
+    kill -TERM "$(<"$s/runner.pid")"
+}
+case $1 in
+  ps)
+    if [[ -e "$s/signal-on-ps" ]]; then rm -f "$s/signal-on-ps"; stop_runner; sleep 0.3; fi
+    ls "$s/containers" ;;
+  run)
+    name=; prev=
+    for a in "$@"; do [[ $prev == --name ]] && name=$a; prev=$a; done
+    : > "$s/containers/$name"
+    trap '[[ -e "$s/stuck" ]] || rm -f "$s/containers/$name"; exit 143' TERM
+    cat > /dev/null
+    signalled=0
+    if [[ -e "$s/signal-on-run" ]]; then rm -f "$s/signal-on-run"; stop_runner; signalled=1; fi
+    # A stopped runner stops this "container"; until then it keeps running.
+    if (( signalled )) || [[ -e "$s/run-sleep" ]]; then sleep 20 & wait $!; fi
+    rm -f "$s/containers/$name"
+    exit "$(cat "$s/run-exit" 2>/dev/null || echo 10)" ;;
+  container)
+    [[ $2 == exists && -e "$s/containers/$last" ]] && exit 0 || exit 1 ;;
+  stop|kill|rm)
+    [[ ! -e "$s/stuck" ]] || exit 125
+    rm -f "$s/containers/$last" ;;
+  *) exit 2 ;;
+esac

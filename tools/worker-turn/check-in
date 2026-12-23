@@ -60,11 +60,23 @@ executable "$host" && executable "$runner" || bad_configuration
 
 # One short status line per turn: printed to stderr, and sent to the optional reporter (log-mcp).
 # A failed report is noted but never changes whether the turn was admitted or closed.
+# The reporter gets the line on stdin and nothing else of the gate's: like the runner, it starts
+# with an empty environment (PATH and LC_ALL only) and every descriptor above 2 closed, so no host
+# credential or open file reaches it. It finds its own reporter-only credential itself.
+report() {
+    (
+        trap - TERM INT HUP
+        for path in /proc/"$BASHPID"/fd/*; do
+            fd=${path##*/}
+            if [[ "$fd" =~ ^[0-9]+$ ]] && (( fd > 2 )); then exec {fd}<&- || exit 126; fi
+        done
+        exec env -i PATH=/usr/bin:/bin LC_ALL=C timeout -k 1s 3s "$reporter" "$turn"
+    )
+}
 observation() {
     local line="Worker $worker turn $turn: $1"
     printf '%s\n' "$line" >&2
-    if [[ "$reporter" != - ]] && ! printf '%s\n' "$line" |
-            timeout -k 1s 3s "$reporter" "$turn" >/dev/null 2>&1; then
+    if [[ "$reporter" != - ]] && ! printf '%s\n' "$line" | report >/dev/null 2>&1; then
         printf '%s\n' 'Turn observation was not confirmed; admission did not depend on logging.' >&2
     fi
 }
