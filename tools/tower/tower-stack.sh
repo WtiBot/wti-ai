@@ -139,30 +139,36 @@ check_system() {
     done
 }
 
+# check_account USER SHELL...: USER must be a normal account (uid and primary gid 1000-59999),
+# its own group only, with one of the given shells. Used on existing accounts and again right
+# after useradd, since a local UID_MIN/GID_MIN could put a new account somewhere else.
+check_account() {
+    local u=$1 uid gid primary extra shell ok=0 s; shift
+    uid=$(id -u "$u")
+    # A system or root account must never become a worker or CI login.
+    (( uid >= 1000 && uid < 60000 )) || die "$u has uid $uid; expected a normal user (1000-59999)."
+    gid=$(id -g "$u")
+    (( gid >= 1000 && gid < 60000 )) || die "$u's primary gid is $gid; expected a private group (1000-59999)."
+    primary=$(id -gn "$u")
+    [[ $primary == "$u" ]] || die "$u's primary group is $primary; expected its own group $u."
+    extra=$(id -nG "$u" | tr ' ' '\n' | grep -vx "$primary" | paste -sd' ' -) || true
+    [[ -z $extra ]] || die "$u is also in: $extra. Remove those groups by hand first."
+    shell=$(getent passwd "$u" | cut -d: -f7)
+    for s in "$@"; do [[ $shell == "$s" ]] && ok=1; done
+    (( ok )) || die "$u has shell $shell; expected one of: $*. Not changed; fix it by hand."
+    say "ok: $u exists (uid $uid), only group $primary, shell $shell"
+}
+
 # --- 1. The wti-bot account -------------------------------------------------------------------
 account() {
     say '== 1. wti-bot account'
     if id -u "$user" >/dev/null 2>&1; then
-        local uid primary extra shell
-        uid=$(id -u "$user")
-        # A normal (uid >= 1000), non-root account only: a system or root account must never
-        # become the worker.
-        (( uid >= 1000 && uid < 60000 )) || die "$user exists with uid $uid; expected a normal user (1000-59999)."
-        # No supplementary groups at all: only its own primary group.
-        local gid
-        gid=$(id -g "$user")
-        (( gid >= 1000 && gid < 60000 )) || die "$user's primary gid is $gid; expected a private group (1000-59999)."
-        primary=$(id -gn "$user")
-        [[ $primary == "$user" ]] || die "$user's primary group is $primary; expected its own group $user."
-        extra=$(id -nG "$user" | tr ' ' '\n' | grep -vx "$primary" | paste -sd' ' -) || true
-        [[ -z $extra ]] || die "$user is also in: $extra. Remove those groups by hand first."
-        shell=$(getent passwd "$user" | cut -d: -f7)
-        [[ $shell == /usr/sbin/nologin || $shell == /bin/false ]] ||
-            die "$user has login shell $shell; expected /usr/sbin/nologin."
-        say "ok: $user exists (uid $uid), only group $primary, shell $shell"
+        check_account "$user" /usr/sbin/nologin /bin/false
     else
         step "create $user (home /home/$user, shell /usr/sbin/nologin, own group)" -- \
             useradd --create-home --home-dir "/home/$user" --shell /usr/sbin/nologin --user-group "$user"
+        # useradd follows local UID_MIN/GID_MIN settings: check what it actually made.
+        [[ $mode == --dry-run ]] || check_account "$user" /usr/sbin/nologin /bin/false
     fi
     if [[ $mode == --apply ]] || id -u "$user" >/dev/null 2>&1; then
         if [[ $(passwd -S "$user" 2>/dev/null | awk '{print $2}') == L ]]; then
@@ -199,15 +205,27 @@ validate_ci_inputs() {
         die 'ssh-keygen does not accept that public key.'
     [[ $bits =~ ^[0-9]+$ ]] || die 'ssh-keygen does not accept that public key.'
     [[ $type != ssh-rsa ]] || (( bits >= 3072 )) || die "RSA key is $bits bits; at least 3072 needed."
-    # One IPv4 or IPv6 address, optionally with a prefix length. No names or wildcards.
-    local ok=0 a b c d pfx
-    if [[ $ci_source =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?$ ]]; then
-        a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]} c=${BASH_REMATCH[3]} d=${BASH_REMATCH[4]} pfx=${BASH_REMATCH[6]:-32}
-        (( a <= 255 && b <= 255 && c <= 255 && d <= 255 && pfx >= 8 && pfx <= 32 )) && ok=1
-    elif [[ $ci_source =~ ^[0-9a-fA-F:]{2,39}(/([0-9]{1,3}))?$ && $ci_source == *:* ]]; then
-        pfx=${BASH_REMATCH[2]:-128}; (( pfx >= 16 && pfx <= 128 )) && ok=1
-    fi
-    (( ok )) || die "--ci-ssh-allow-from must be one IP address or CIDR (IPv4 /8-/32, IPv6 /16-/128)."
+    # One IPv4 or IPv6 address, optionally with a prefix length. No names or wildcards. Parsed by
+    # Python's ipaddress module (strict: no host bits set past the prefix) and written back in its
+    # normal form, so sshd sees exactly one well-formed address or network.
+    command -v python3 >/dev/null || die 'python3 is needed to check --ci-ssh-allow-from; install it first.'
+    local norm
+    norm=$(python3 -I -c '
+import ipaddress, sys
+s = sys.argv[1]
+try:
+    if "/" in s:
+        n = ipaddress.ip_network(s, strict=True)
+        lo = 8 if n.version == 4 else 16
+        if not (lo <= n.prefixlen <= n.max_prefixlen): sys.exit(1)
+        print(n.with_prefixlen)
+    else:
+        print(ipaddress.ip_address(s))
+except ValueError:
+    sys.exit(1)
+' "$ci_source") || die "--ci-ssh-allow-from must be one IP address or network (IPv4 /8-/32, IPv6 /16-/128, no host bits past the prefix)."
+    [[ $norm =~ ^[0-9a-fA-F.:/]+$ ]] || die "--ci-ssh-allow-from did not parse cleanly."
+    ci_source=$norm
     ci_line="from=\"$ci_source\",restrict $type $blob $ci_user"
     ci_blob=$blob
 }
@@ -217,23 +235,12 @@ ci_account() {
     say "key: $(printf '%s\n' "${ci_line#* }" | ssh-keygen -l -f - | awk '{print $1, $2, $4}'), allowed from $ci_source only"
     command -v sshd >/dev/null || [[ -x /usr/sbin/sshd ]] || say 'note: openssh-server is not installed, so the CI key has no effect until it is.'
     if id -u "$ci_user" >/dev/null 2>&1; then
-        local uid primary extra shell
-        uid=$(id -u "$ci_user")
-        (( uid >= 1000 && uid < 60000 )) || die "$ci_user exists with uid $uid; expected a normal user (1000-59999)."
-        local gid
-        gid=$(id -g "$ci_user")
-        (( gid >= 1000 && gid < 60000 )) || die "$ci_user's primary gid is $gid; expected a private group (1000-59999)."
-        primary=$(id -gn "$ci_user")
-        [[ $primary == "$ci_user" ]] || die "$ci_user's primary group is $primary; expected $ci_user."
-        extra=$(id -nG "$ci_user" | tr ' ' '\n' | grep -vx "$primary" | paste -sd' ' -) || true
-        [[ -z $extra ]] || die "$ci_user is also in: $extra. Remove those groups by hand first."
-        shell=$(getent passwd "$ci_user" | cut -d: -f7)
-        [[ $shell == /bin/bash || $shell == /usr/bin/bash || $shell == /bin/sh ]] ||
-            die "$ci_user has shell $shell; CI needs a shell to run commands. Not changed; fix it by hand."
-        say "ok: $ci_user exists (uid $uid), only group $primary, shell $shell"
+        check_account "$ci_user" /bin/bash /usr/bin/bash /bin/sh
     else
         step "create $ci_user (home /home/$ci_user, shell /bin/bash, own group)" -- \
             useradd --create-home --home-dir "/home/$ci_user" --shell /bin/bash --user-group "$ci_user"
+        # Check what useradd actually made before any key is added for it.
+        [[ $mode == --dry-run ]] || check_account "$ci_user" /bin/bash /usr/bin/bash /bin/sh
     fi
     if [[ $mode == --apply ]]; then
         [[ $(passwd -S "$ci_user" 2>/dev/null | awk '{print $2}') == L ]] || step "lock $ci_user's password" -- passwd -l "$ci_user"
