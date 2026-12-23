@@ -1,6 +1,7 @@
 #!/bin/bash
 # Fake HOST for the check-in gate. It serves a prepared snapshot, records admissions and
-# clock-outs in files next to itself, and fails on purpose when a reject-* marker file exists.
+# clock-outs in files next to itself, fails on purpose when a reject-* marker file exists, and
+# pauses when a slow-* marker exists.
 set -euo pipefail
 d=$(dirname "$0")
 case "$1" in
@@ -17,6 +18,8 @@ case "$1" in
     test "$(jq -c . "$d/snapshot.json")" = "$snapshot"
     # The fixture's successful compare/admit is the only lastSeen writer.
     printf '%s %s\n' "$4" "$5" >> "$d/admitted"
+    # slow-admit: hold the reply after recording admission, so a test can signal the gate here.
+    if [[ -e "$d/slow-admit" ]]; then sleep 1; fi
     jq -n --arg w "$2" --arg r "$3" --arg t "$4" --arg rev "$5" --arg hash "$6" \
         '{workerId:$w,runId:$r,turnId:$t,revision:$rev,snapshotSha256:$hash,admitted:true}'
     ;;
@@ -24,6 +27,8 @@ case "$1" in
     # Args: clock-out WORKER RUN TURN REVISION EXIT_CODE.
     [[ ! -e "$d/reject-close" ]]
     printf '%s %s\n' "$4" "$6" >> "$d/closed"
+    # slow-close: hold the reply after recording clock-out, so a test can signal the gate here.
+    if [[ -e "$d/slow-close" ]]; then sleep 1; fi
     ;;
   *) exit 2;;
 esac

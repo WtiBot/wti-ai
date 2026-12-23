@@ -146,30 +146,36 @@ class WorkerTurnCheckInSpec extends Specification {
         lines('observed').size() == 2
     }
 
-    def 'a stopped gate stops its runner and still clocks the turn out'() {
-        given: 'a worker that would run past the test'
+    def 'a gate stopped #moment still clocks the admitted turn out'() {
+        given:
         snapshot(TURN_A, REV_A, 'quest-new', 'message')
-        file('deadline').createNewFile()
+        markers.each { file(it).createNewFile() }
 
-        when: 'the gate is sent TERM after admission'
+        when: 'the gate is sent TERM once the host has recorded the step'
         def output = file("output-${TURN_A}")
         def command = ['/bin/bash', '-c', 'exec 3<"$1"; shift; exec "$@"', 'fixture', file('do-not-inherit').path,
                        file('check-in').path, file('host').path, file('runner').path, file('observer').path,
                        WORKER, RUN, TURN_A, REV_A, '30', '60']
         def process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output).start()
-        def admittedBy = System.currentTimeMillis() + 10_000
-        while (!file('delivered').exists() && System.currentTimeMillis() < admittedBy) { sleep 50 }
+        def by = System.currentTimeMillis() + 10_000
+        while (!file(signalAfter).exists() && System.currentTimeMillis() < by) { sleep 20 }
         process.destroy()   // SIGTERM
         def finished = process.waitFor(15, TimeUnit.SECONDS)
         if (!finished) { process.destroyForcibly() }
 
-        then: 'the runner was stopped, the turn was clocked out, and the gate says it was cancelled'
+        then: 'exactly one admission and one clock-out, with the expected result'
         finished
-        process.exitValue() != 0
+        process.exitValue() == code
         lines('admitted').size() == 1
-        lines('closed').size() == 1
-        lines('closed')[0].startsWith("$TURN_A ")
-        output.getText('UTF-8').contains('cancelled')
+        lines('closed') == ["$TURN_A $closedAs"]
+        delivered().size() == ran
+        output.getText('UTF-8').contains(says)
+
+        where:
+        moment                        | markers        | signalAfter | code | closedAs | ran | says
+        'while the runner runs'       | ['deadline']   | 'delivered' | 143  | '143'    | 1   | 'cancelled'
+        'after admission, pre-runner' | ['slow-admit'] | 'admitted'  | 143  | '143'    | 0   | 'cancelled'
+        'during clock-out'            | ['slow-close'] | 'closed'    | 0    | '0'      | 1   | 'admitted; closed'
     }
 
     def 'reporter failure is not an admission or a lifecycle failure'() {

@@ -116,6 +116,19 @@ chmod 644 -- "$state/runs/$run.quest"
 # --- Registrar record ------------------------------------------------------------------------
 registrar="$state/registrar/$agent.json"
 started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# If the last launch left a turn whose outcome the host may not know (still checking-in, interrupted,
+# or clock-out unconfirmed), carry it forward as "unresolved" so the next record doesn't erase the
+# turn the host has to reconcile. A record that was resolved carries nothing new, and one already
+# carried stays carried: clearing it is the host's job once it has reconciled that turn.
+unresolved=null
+if [[ -f "$registrar" && ! -L "$registrar" ]]; then
+    unresolved=$(jq -c '
+        if (.state == "checking-in" or (.detail // "" | test("interrupted|clock-out unconfirmed")))
+           and (.turn // "") != ""
+        then {runId, turn, state, detail, updatedAt}
+        else (.unresolved // null) end' -- "$registrar" 2>/dev/null) || unresolved=null
+    [[ -n "$unresolved" ]] || unresolved=null
+fi
 
 # record STATE [TURN] [DETAIL] -> replace this agent's registrar file atomically (write, then rename).
 # States: starting, checking-in, working, done, blocked, stopped.
@@ -125,17 +138,34 @@ record() {
     jq -n --arg agent "$agent" --arg quest "$quest" --arg run "$run" --arg state "$1" \
         --arg turn "${2:-}" --arg detail "${3:-}" --argjson pid "$$" \
         --arg started "$started" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --argjson unresolved "$unresolved" \
         '{version:1, agent:$agent, quest:$quest, runId:$run, pid:$pid, state:$state,
-          turn:$turn, detail:$detail, startedAt:$started, updatedAt:$at}' >"$tmp"
+          turn:$turn, detail:$detail, startedAt:$started, updatedAt:$at, unresolved:$unresolved}' >"$tmp"
     chmod 644 -- "$tmp"   # the app's registrar view reads it; it holds no secrets
     mv -f -- "$tmp" "$registrar"
 }
 # Stopping the launcher (TERM/INT/HUP) forwards the signal to the running check-in, which stops the
 # worker's container and still clocks the turn out. The launcher waits for that, records both the
 # interruption and the turn's result, then exits and releases the lock.
-interrupted=0 child=
-interrupt() { interrupted=1; [[ -z "$child" ]] || kill -TERM "$child" 2>/dev/null || true; }
+interrupted=0 signals=0 child=
+interrupt() {
+    interrupted=1 signals=$((signals + 1))
+    [[ -z "$child" ]] || kill -TERM "$child" 2>/dev/null || true
+}
 trap interrupt TERM INT HUP
+# wait_child: collect check-in's final status. A trapped signal makes `wait` return early, so ask
+# again until a wait finishes with no new signal; 127 on a repeat means the status was already taken.
+wait_child() {
+    local before r
+    rc=
+    while :; do
+        before=$signals r=0
+        wait "$child" || r=$?
+        if (( signals == before )); then rc=$r; return; fi
+        if (( r == 127 )) && [[ -n "$rc" ]]; then return; fi
+        rc=$r
+    done
+}
 record starting
 
 # --- Turn loop -------------------------------------------------------------------------------
@@ -148,7 +178,7 @@ record starting
 #     73 = an earlier container for this worker is still running
 #   check-in:
 #     75 = refused before anything ran (stale, missing or unconfirmed)
-#     76 = the worker ran, but its clock-out was not confirmed
+#     76 = the turn was admitted and ended, but its clock-out was not confirmed
 #    124 = the turn hit TURN_SECONDS
 for (( n = 1; n <= max_turns; n++ )); do
     (( interrupted == 0 )) || break
@@ -161,14 +191,12 @@ for (( n = 1; n <= max_turns; n++ )); do
     turn=$(cat /proc/sys/kernel/random/uuid)
     record checking-in "$turn"
 
+    # check-in doesn't get the lock descriptor, so nothing it leaves behind can hold the agent lock.
     "$checkin" "$host" "$runner" "$reporter" "$agent" "$run" "$turn" "$revision" \
-        "$max_age" "$turn_seconds" &
+        "$max_age" "$turn_seconds" {lock}>&- &
     child=$!
     (( interrupted == 0 )) || kill -TERM "$child" 2>/dev/null || true
-    rc=0
-    wait "$child" || rc=$?
-    # A trapped signal interrupts `wait` early; keep waiting until check-in has really finished.
-    while kill -0 "$child" 2>/dev/null; do rc=0; wait "$child" || rc=$?; done
+    wait_child
     child=
 
     case $rc in
@@ -181,7 +209,7 @@ for (( n = 1; n <= max_turns; n++ )); do
         70)  result='worker failed' ;;
         73)  result='an earlier container for this agent is still running' ;;
         75)  result='check-in refused: stale, missing or unconfirmed' ;;
-        76)  result='worker ended; clock-out unconfirmed' ;;
+        76)  result='admitted turn ended; clock-out unconfirmed' ;;
         124) result='turn hit TURN_SECONDS' ;;
         *)   result="turn exited $rc" ;;
     esac

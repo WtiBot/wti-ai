@@ -113,6 +113,31 @@ fi
 digest_line=$(printf '%s' "$snapshot" | sha256sum)
 digest=${digest_line%% *}
 
+# Cancellation (TERM/INT/HUP) is handled from here until the gate exits, so a signal at any point
+# after the host may have recorded admission still ends in clock-out:
+#   before the runner starts -> the runner is skipped and the turn is clocked out as 143
+#   while the runner runs     -> TERM is forwarded to it and the gate waits for it to really exit
+#   during clock-out          -> noted; clock-out still finishes
+cancelled=0 signals=0 child=
+cancel() {
+    cancelled=1 signals=$((signals + 1))
+    [[ -z "$child" ]] || kill -TERM "$child" 2>/dev/null || true
+}
+trap cancel TERM INT HUP
+# wait_child: collect the runner's final status. A trapped signal makes `wait` return early, so ask
+# again until a wait finishes with no new signal; 127 on a repeat means the status was already taken.
+wait_child() {
+    local before r
+    rc=
+    while :; do
+        before=$signals r=0
+        wait "$child" || r=$?
+        if (( signals == before )); then rc=$r; return; fi
+        if (( r == 127 )) && [[ -n "$rc" ]]; then return; fi
+        rc=$r
+    done
+}
+
 # The protected host must atomically compare this exact snapshot to current authority and record
 # admission/lastSeen. A transport failure is uncertain, so do not run or silently repeat.
 if ! receipt=$(printf '%s' "$snapshot" |
@@ -130,37 +155,35 @@ fi
 # The host-installed launcher is responsible for switching to the separately isolated worker.
 # Do not pass host environment or the host's inherited file descriptors to that launcher.
 #
-# The runner runs as a child we wait on, so a TERM/INT/HUP sent to this gate (for example by the
-# launcher being stopped) is forwarded to it, and the turn still reaches clock-out with the runner's
-# real exit status. The trap is installed before the child starts, so no signal falls in a gap.
+# The runner runs as a child we wait on, so cancellation can be forwarded to it (see above).
 # TERM gives the runner up to 15s to stop its container before timeout kills it.
-cancelled=0 child=
-cancel() { cancelled=1; [[ -z "$child" ]] || kill -TERM "$child" 2>/dev/null || true; }
-trap cancel TERM INT HUP
-(
-    trap - TERM INT HUP
-    for path in /proc/"$BASHPID"/fd/*; do
-        fd=${path##*/}
-        if [[ "$fd" =~ ^[0-9]+$ ]] && (( fd > 2 )); then exec {fd}<&- || exit 126; fi
-    done
-    exec env -i PATH=/usr/bin:/bin LC_ALL=C timeout -k 15s "$turn_seconds" "$runner"
-) <<<"$snapshot" &
-child=$!
-(( cancelled == 0 )) || kill -TERM "$child" 2>/dev/null || true
-rc=0
-wait "$child" || rc=$?
-# A trapped signal interrupts `wait` early; keep waiting until the runner has really exited.
-while kill -0 "$child" 2>/dev/null; do rc=0; wait "$child" || rc=$?; done
-trap - TERM INT HUP
+if (( cancelled )); then
+    rc=143
+else
+    (
+        trap - TERM INT HUP
+        for path in /proc/"$BASHPID"/fd/*; do
+            fd=${path##*/}
+            if [[ "$fd" =~ ^[0-9]+$ ]] && (( fd > 2 )); then exec {fd}<&- || exit 126; fi
+        done
+        exec env -i PATH=/usr/bin:/bin LC_ALL=C timeout -k 15s "$turn_seconds" "$runner"
+    ) <<<"$snapshot" &
+    child=$!
+    (( cancelled == 0 )) || kill -TERM "$child" 2>/dev/null || true
+    wait_child
+    child=
+fi
+ran_cancelled=$cancelled   # a signal during clock-out below doesn't change how the turn ended
 
 # This is a host lifecycle receipt, not a model-advertised status, mail ACK, or report.
-# Exit 76 (not 75) means the worker DID run but its clock-out wasn't confirmed, so the launcher can
-# tell it apart from a turn that was refused before anything ran.
+# Exit 76 (not 75) means the turn was admitted and ended (the runner or the worker may have stopped
+# it; the rc says which) but its clock-out wasn't confirmed, so the launcher can tell it apart from a
+# turn that was refused before admission.
 if ! call_host clock-out "$worker" "$run" "$turn" "$revision" "$rc" >/dev/null; then
-    observation "blocked: worker ended (exit $rc) but clock-out was not confirmed"
+    observation "blocked: admitted turn ended (exit $rc) but clock-out was not confirmed"
     exit 76
 fi
-if (( cancelled )); then observation "admitted; cancelled (exit $rc)"
+if (( ran_cancelled )); then observation "admitted; cancelled (exit $rc)"
 elif (( rc == 0 )); then observation 'admitted; closed'
 else observation "admitted; stopped (exit $rc)"
 fi
