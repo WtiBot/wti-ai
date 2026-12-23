@@ -108,7 +108,8 @@ protected "$runtime" || die "podman is not a protected install: $runtime" 69
 uid=$(id -u)
 HOME=$(getent passwd "$uid" | cut -d: -f6)
 XDG_RUNTIME_DIR="$root/run/user/$uid"
-[[ -n "$HOME" && -d "$HOME" && ! -L "$HOME" && $(stat -c %u -- "$HOME") == "$uid" ]] ||
+[[ -n "$HOME" && -d "$HOME" && ! -L "$HOME" && $(stat -c %u -- "$HOME") == "$uid" ]] &&
+    (( (8#$(stat -c %a -- "$HOME") & 022) == 0 )) ||
     die "$(id -un)'s home folder is missing or not its own, so rootless podman can't run" 69
 [[ -d "$XDG_RUNTIME_DIR" && ! -L "$XDG_RUNTIME_DIR" && $(stat -c '%u %a' -- "$XDG_RUNTIME_DIR") == "$uid 700" ]] ||
     die "$XDG_RUNTIME_DIR is missing or unsafe (enable linger: loginctl enable-linger $(id -un)); rootless podman can't run" 69

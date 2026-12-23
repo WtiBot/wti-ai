@@ -111,7 +111,8 @@ protected_file "$runtime" || exit 64
 uid=$(id -u)
 HOME=$(getent passwd "$uid" | cut -d: -f6)
 XDG_RUNTIME_DIR="$root/run/user/$uid"
-[[ -n "$HOME" && -d "$HOME" && ! -L "$HOME" && $(stat -c %u -- "$HOME") == "$uid" ]] || exit 69
+[[ -n "$HOME" && -d "$HOME" && ! -L "$HOME" && $(stat -c %u -- "$HOME") == "$uid" ]] &&
+    (( (8#$(stat -c %a -- "$HOME") & 022) == 0 )) || exit 69
 [[ -d "$XDG_RUNTIME_DIR" && ! -L "$XDG_RUNTIME_DIR" && $(stat -c '%u %a' -- "$XDG_RUNTIME_DIR") == "$uid 700" ]] || exit 69
 export HOME XDG_RUNTIME_DIR
 

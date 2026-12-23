@@ -259,6 +259,23 @@ class ContainerRunnerSpec extends Specification {
         !file('elsewhere').exists()
     }
 
+    def 'a home folder others can write is refused (69) and podman is never called'() {
+        given:
+        def home = ['getent', 'passwd', ['id', '-u'].execute().text.trim()].execute().text.split(':')[5]
+        def before = Files.getPosixFilePermissions(new File(home).toPath())
+        Files.setPosixFilePermissions(new File(home).toPath(), before + [java.nio.file.attribute.PosixFilePermission.GROUP_WRITE])
+
+        when:
+        def result = run()
+
+        then:
+        result.code == 69
+        calls().isEmpty()
+
+        cleanup:
+        Files.setPosixFilePermissions(new File(home).toPath(), before)
+    }
+
     def 'a setuid podman is refused (64) and never run'() {
         given:
         ['chmod', 'u+s', file('root/usr/bin/podman').path].execute().waitFor()
