@@ -13,8 +13,8 @@ Usage: bash tower-stack.sh [--dry-run | --apply | --help]
   --apply     Run as root on the installed Tower, after `tower-provision.sh --apply`.
 
 What --apply does, each step skipped when already done:
-  1. wti-bot account: a normal user with a locked password, no login shell, and no
-     sudo/admin/docker groups. Refuses if an existing wti-bot has any of those.
+  1. wti-bot account: a normal user (uid 1000+) with a locked password, no login shell,
+     and no supplementary groups. Refuses an existing wti-bot that differs.
   2. A subordinate uid/gid range of 65536 for wti-bot (needed by rootless Podman),
      placed after every existing range in /etc/subuid and /etc/subgid.
   3. loginctl enable-linger wti-bot, so its user services and /run/user/UID exist
@@ -23,7 +23,8 @@ What --apply does, each step skipped when already done:
      only if that archive offers it. No third-party repositories.
   5. Prometheus and the node exporter (and cAdvisor if the archive offers it), from the
      Ubuntu archive, listening on 127.0.0.1 only. Services are kept from starting
-     until they are bound to localhost.
+     until they are bound to localhost; if any port is missing or listens beyond
+     127.0.0.1, the metrics units are stopped and disabled.
 
 Not done here (later stages, printed at the end): Tailscale, the Watcher, the
 wtibot-launch install (not yet approved by James), the Android SDK.
@@ -41,6 +42,7 @@ step() {
 user=wti-bot
 range_size=65536
 policy_rc=/usr/sbin/policy-rc.d
+units=()
 
 # next_range FILE... -> the first start, at or above 100000 and on a 65536 boundary, past
 # every range listed in the given subuid/subgid files.
@@ -109,14 +111,20 @@ check_system() {
 account() {
     say '== 1. wti-bot account'
     if id -u "$user" >/dev/null 2>&1; then
-        local g shell
-        for g in sudo admin wheel docker lxd libvirt; do
-            id -nG "$user" | tr ' ' '\n' | grep -qx "$g" && die "$user is in group $g; remove it by hand first."
-        done
+        local uid primary extra shell
+        uid=$(id -u "$user")
+        # A normal (uid >= 1000), non-root account only: a system or root account must never
+        # become the worker.
+        (( uid >= 1000 && uid < 60000 )) || die "$user exists with uid $uid; expected a normal user (1000-59999)."
+        # No supplementary groups at all: only its own primary group.
+        primary=$(id -gn "$user")
+        [[ $primary == "$user" ]] || die "$user's primary group is $primary; expected its own group $user."
+        extra=$(id -nG "$user" | tr ' ' '\n' | grep -vx "$primary" | paste -sd' ' -) || true
+        [[ -z $extra ]] || die "$user is also in: $extra. Remove those groups by hand first."
         shell=$(getent passwd "$user" | cut -d: -f7)
         [[ $shell == /usr/sbin/nologin || $shell == /bin/false ]] ||
             die "$user has login shell $shell; expected /usr/sbin/nologin."
-        say "ok: $user exists ($(id "$user")), no admin groups, shell $shell"
+        say "ok: $user exists (uid $uid), only group $primary, shell $shell"
     else
         step "create $user (home /home/$user, shell /usr/sbin/nologin, own group)" -- \
             useradd --create-home --home-dir "/home/$user" --shell /usr/sbin/nologin --user-group "$user"
@@ -208,18 +216,19 @@ metrics() {
     elif candidate cadvisor; then cadvisor=1; want+=(cadvisor)
     else say 'GAP: cadvisor is not in the configured Ubuntu archive; container metrics come later (podman stats).'
     fi
-    if (( ${#want[@]} )); then
-        if [[ $mode == --apply ]]; then
-            # Keep the new services from starting (and listening on all addresses) until they
-            # are bound to localhost below.
+    units=(prometheus prometheus-node-exporter)
+    (( cadvisor )) && units+=(cadvisor)
+    if [[ $mode == --apply ]]; then
+        # Until every unit is confirmed listening on 127.0.0.1 only, any failure stops and disables
+        # the metrics units, so nothing is left serving (or set to start) on all addresses.
+        trap 'metrics_down; rm -f "$policy_rc"' EXIT
+        if (( ${#want[@]} )); then
+            # Keep new services from starting at install time, before they are bound to localhost.
             [[ ! -e $policy_rc ]] || die "$policy_rc already exists; remove or review it first."
             printf '#!/bin/sh\nexit 101\n' > "$policy_rc"; chmod 0755 "$policy_rc"
-            trap 'rm -f "$policy_rc"' EXIT
-            apt_install "${want[@]}"
-        else
-            apt_install "${want[@]}"
         fi
     fi
+    (( ${#want[@]} == 0 )) || apt_install "${want[@]}"
     step 'bind Prometheus to 127.0.0.1:9090' -- \
         set_default_args /etc/default/prometheus '--web.listen-address=127.0.0.1:9090'
     step 'bind the node exporter to 127.0.0.1:9100' -- \
@@ -227,20 +236,33 @@ metrics() {
     if (( cadvisor )); then
         step 'bind cAdvisor to 127.0.0.1:8080 (systemd drop-in)' -- write_cadvisor_dropin
     fi
-    if [[ $mode == --apply ]]; then
-        rm -f "$policy_rc"; trap - EXIT
-        systemctl daemon-reload
-        local units=(prometheus prometheus-node-exporter)
-        (( cadvisor )) && units+=(cadvisor)
-        systemctl enable "${units[@]}"
-        systemctl restart "${units[@]}"
-        sleep 2
-        say 'listening (expect 127.0.0.1 only):'
-        ss -ltnH '( sport = :9090 or sport = :9100 or sport = :8080 )' | awk '{print "  " $4}'
-        if ss -ltnH '( sport = :9090 or sport = :9100 or sport = :8080 )' | awk '{print $4}' | grep -qv '^127\.0\.0\.1:'; then
-            die 'A metrics port is listening beyond 127.0.0.1. Stop it and review the settings above.'
-        fi
+    [[ $mode == --apply ]] || return 0
+    rm -f "$policy_rc"
+    systemctl daemon-reload
+    systemctl enable "${units[@]}"
+    systemctl restart "${units[@]}"
+    sleep 3
+    local listening port bad=0
+    listening=$(ss -ltnH '( sport = :9090 or sport = :9100 or sport = :8080 )' | awk '{print $4}')
+    say 'listening (expect 127.0.0.1 only):'; printf '  %s\n' $listening
+    # Every expected port must have a 127.0.0.1 listener, and nothing may listen elsewhere.
+    local ports=(9090 9100); (( cadvisor )) && ports+=(8080)
+    for port in "${ports[@]}"; do
+        grep -qx "127.0.0.1:$port" <<< "$listening" || { say "missing: 127.0.0.1:$port"; bad=1; }
+    done
+    if grep -v '^127\.0\.0\.1:' <<< "$listening" | grep -q .; then say 'a metrics port listens beyond 127.0.0.1'; bad=1; fi
+    if (( bad )); then
+        systemctl --no-pager --lines=5 status "${units[@]}" || true
+        die 'Metrics did not come up on 127.0.0.1 only; the units were stopped and disabled.'
     fi
+    trap - EXIT
+}
+# metrics_down: stop and disable whichever metrics units exist (used on any failure).
+metrics_down() {
+    local u
+    for u in "${units[@]}"; do
+        systemctl disable --now "$u" >/dev/null 2>&1 || true
+    done
 }
 write_cadvisor_dropin() {
     local bin dir=/etc/systemd/system/cadvisor.service.d
