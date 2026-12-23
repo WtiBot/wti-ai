@@ -58,12 +58,13 @@ setting() { sed -n "s/^$1=//p" -- "$conf" | tail -n 1; }
 # IMAGE must be pinned by digest, so the code that runs can't change behind a moving tag.
 image=$(setting IMAGE)
 [[ "$image" =~ ^[a-z0-9./_:-]+@sha256:[0-9a-f]{64}$ ]] || exit 64
-# NETWORK is "none" (no network at all) or the name of a podman network the operator created
-# with an egress allowlist (for example, only the model API). Never the default bridge.
-# An omitted NETWORK means none, as README "Prepare a worker" says.
+# NETWORK must be "none" (or omitted, which means none). A named podman network can't be trusted
+# here: rootless networks live in wti-bot's own namespace, so the launch account could create or
+# swap a same-named network without the egress allowlist. Network access for workers needs an
+# egress control that root owns (see README "Network"), and is refused until that exists.
 network=$(setting NETWORK)
 [[ -n "$network" ]] || network=none
-[[ "$network" == none || "$network" =~ ^wtibot-[a-z0-9-]{1,48}$ ]] || exit 64
+[[ "$network" == none ]] || exit 64
 
 # Both directories are prepared by the operator (James) once per worker, before the first launch,
 # as described in README "Prepare a worker". This script never creates or fills them.
@@ -79,28 +80,34 @@ work="/var/lib/wtibot/work/$worker"
 runtime=/usr/bin/podman
 [[ -x "$runtime" ]] || exit 69
 
-# One container per worker at a time. A container left over from an earlier turn would share the
-# read-write workspace, so refuse (73) rather than start a second one.
+# One container per worker at a time. Hold a per-worker lock from this check until the container
+# has ended, so two runner invocations (with or without the launcher) can't both pass the check and
+# start containers sharing the read-write workspace. A container left over from an earlier turn
+# also refuses (73).
+exec {runner_lock}>"/var/lib/wtibot/runs/$worker.runner.lock" || exit 64
+flock -n "$runner_lock" || exit 73
 name="wtibot-$worker-${turn:0:8}"
 running=$("$runtime" ps -q --filter "name=^wtibot-${worker//./\\.}-[0-9a-f]{8}\$") || exit 69
 [[ -z "$running" ]] || exit 73
 
 # podman runs as a child we wait on, not via exec. Killing the podman client does not stop the
 # container, so on TERM (deadline or cancellation from the gate) stop the container by name, then
-# confirm it is gone before exiting: at most about 15s (stop 5s, client 3s, removal 5s), inside
-# check-in's `timeout -k 30s` window.
+# confirm it is gone before exiting. Every podman call is bounded; the worst case is about 31s,
+# inside check-in's `timeout -k 45s` window.
 #   143 = the container was stopped and is confirmed gone
 #    74 = the container could not be confirmed gone (a later launch then refuses with 73)
 client= cancelled=0
+# pm SECONDS ARGS...: one podman cleanup call, bounded so a hung client can't stall cancellation.
+pm() { local t=$1; shift; timeout -k 1s "$t" "$runtime" "$@" >/dev/null 2>&1; }
 gone() {
     local r=0
-    "$runtime" container exists -- "$name" >/dev/null 2>&1 || r=$?
-    (( r == 1 ))   # 1 = no such container; 0 = still there; anything else = can't tell
+    pm 2s container exists -- "$name" || r=$?
+    (( r == 1 ))   # 1 = no such container; 0 = still there; anything else (incl. timeout) = can't tell
 }
 stop_container() {
     local i
     # TERM, then KILL after 5s; if that fails (or the container isn't created yet), kill it outright.
-    "$runtime" stop -t 5 -- "$name" >/dev/null 2>&1 || "$runtime" kill -- "$name" >/dev/null 2>&1 || true
+    pm 8s stop -t 5 -- "$name" || pm 3s kill -- "$name" || true
     # Stop the client too, so a container that was still being created isn't started after this.
     # The client gets 3s to exit after TERM, then KILL; this never waits on it unbounded.
     if [[ -n "$client" ]]; then
@@ -110,9 +117,9 @@ stop_container() {
         wait "$client" 2>/dev/null || true
     fi
     # `run --rm` removes the container when it ends; confirm, and force-remove if it lingers.
-    for (( i = 0; i < 5; i++ )); do
+    for (( i = 0; i < 3; i++ )); do
         gone && return 0
-        "$runtime" rm -f -t 0 -- "$name" >/dev/null 2>&1 || true
+        pm 2s rm -f -t 0 -- "$name" || true
         sleep 1
     done
     gone

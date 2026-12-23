@@ -124,6 +124,22 @@ class WorkerTurnCheckInSpec extends Specification {
         how << ['group-writable file', 'symlink']
     }
 
+    def 'a lost admission receipt is uncertain (77), not a refusal, and nothing runs'() {
+        given:
+        snapshot(TURN_A, REV_A, 'quest-new', 'message')
+        file('lose-receipt').createNewFile()
+
+        when:
+        def result = launch(TURN_A, REV_A)
+
+        then: 'the host recorded admission, but the gate does not run or close the turn'
+        result.code == 77
+        result.output.contains('admission unconfirmed')
+        lines('admitted').size() == 1
+        !file('delivered').exists()
+        !file('closed').exists()
+    }
+
     def 'deadline and missing clock-out remain observable even if the worker emits no report'() {
         given:
         snapshot(TURN_A, REV_A, 'quest-new', 'message')

@@ -117,13 +117,13 @@ chmod 644 -- "$state/runs/$run.quest"
 registrar="$state/registrar/$agent.json"
 started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 # If the last launch left a turn whose outcome the host may not know (still checking-in, interrupted,
-# or clock-out unconfirmed), carry it forward as "unresolved" so the next record doesn't erase the
+# admission or clock-out unconfirmed, or a container not confirmed stopped), carry it forward as "unresolved" so the next record doesn't erase the
 # turn the host has to reconcile. A record that was resolved carries nothing new, and one already
 # carried stays carried: clearing it is the host's job once it has reconciled that turn.
 unresolved=null
 if [[ -f "$registrar" && ! -L "$registrar" ]]; then
     unresolved=$(jq -c '
-        if (.state == "checking-in" or (.detail // "" | test("interrupted|clock-out unconfirmed")))
+        if (.state == "checking-in" or (.detail // "" | test("interrupted|clock-out unconfirmed|admission unconfirmed|could not be confirmed stopped")))
            and (.turn // "") != ""
         then {runId, turn, state, detail, updatedAt}
         else (.unresolved // null) end' -- "$registrar" 2>/dev/null) || unresolved=null
@@ -180,6 +180,7 @@ record starting
 #   check-in:
 #     75 = refused before anything ran (stale, missing or unconfirmed)
 #     76 = the turn was admitted and ended, but its clock-out was not confirmed
+#     77 = admission is uncertain: the host may have admitted the turn (no reply or a bad receipt)
 #    124 = the turn hit TURN_SECONDS
 for (( n = 1; n <= max_turns; n++ )); do
     (( interrupted == 0 )) || break
@@ -209,9 +210,10 @@ for (( n = 1; n <= max_turns; n++ )); do
         69)  result='runner refused: rootless podman unavailable' ;;
         70)  result='worker failed' ;;
         73)  result='an earlier container for this agent is still running' ;;
-        74)  result='cancelled; container could not be confirmed stopped' ;;
+        74)  result='cancelled; container could not be confirmed stopped (may still be running)' ;;
         75)  result='check-in refused: stale, missing or unconfirmed' ;;
         76)  result='admitted turn ended; clock-out unconfirmed' ;;
+        77)  result='admission unconfirmed; the host may have admitted this turn' ;;
         124) result='turn hit TURN_SECONDS' ;;
         *)   result="turn exited $rc" ;;
     esac
@@ -220,7 +222,7 @@ for (( n = 1; n <= max_turns; n++ )); do
         0)        record working "$turn" "$result" ;;
         10)       record done "$turn" "$result"; exit 0 ;;
         11)       record blocked "$turn" "$result"; exit 0 ;;
-        65|75|76) record blocked "$turn" "$result"; exit "$rc" ;;
+        65|74|75|76|77) record blocked "$turn" "$result"; exit "$rc" ;;
         *)        record stopped "$turn" "$result"; exit "$rc" ;;
     esac
 done

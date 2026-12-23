@@ -14,10 +14,17 @@ case "$1" in
     snapshot=$(cat)
     digest=$(printf '%s' "$snapshot" | sha256sum | cut -d ' ' -f 1)
     test "$digest" = "$6"
-    [[ ! -e "$d/reject-admit" ]]
+    # reject-admit: an explicit refusal receipt (admitted:false); nothing is recorded.
+    if [[ -e "$d/reject-admit" ]]; then
+        jq -n --arg w "$2" --arg r "$3" --arg t "$4" --arg rev "$5" --arg hash "$6" \
+            '{workerId:$w,runId:$r,turnId:$t,revision:$rev,snapshotSha256:$hash,admitted:false}'
+        exit 0
+    fi
     test "$(jq -c . "$d/snapshot.json")" = "$snapshot"
     # The fixture's successful compare/admit is the only lastSeen writer.
     printf '%s %s\n' "$4" "$5" >> "$d/admitted"
+    # lose-receipt: admission is recorded, but the reply never arrives (uncertain for the gate).
+    if [[ -e "$d/lose-receipt" ]]; then exit 1; fi
     # slow-admit: hold the reply after recording admission, so a test can signal the gate here.
     if [[ -e "$d/slow-admit" ]]; then sleep 1; fi
     jq -n --arg w "$2" --arg r "$3" --arg t "$4" --arg rev "$5" --arg hash "$6" \
