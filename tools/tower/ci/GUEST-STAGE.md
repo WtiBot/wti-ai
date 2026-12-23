@@ -44,6 +44,27 @@ bash "$MEDIA/fixture/verify.sh" --image "$image"
 
 Require the exact canonical reference to resolve offline and the synthetic build/removal receipt. Eject all staging/seed media before the existing `trial-check.sh vm-before` check, which expects one overlay disk. No registry service, proxy credential or private checkout is shared with a container.
 
+## Automatic offline proof
+
+From the root of this reviewed checkout on the KVM host, set the path and SHA-256 to the independently verified staging ISO. The host downloads a signed Noble amd64 base. The fresh guest receives two vCPUs, 4 GiB RAM, a sparse overlay of at least 20 GiB and zero NICs. Allow disk space for the base, stage copy, packages and imported image. The host also needs `isoinfo` from `genisoimage`.
+
+```bash
+sudo bash tools/tower/ci/tower-offline-boot.sh --prove "$STAGE_ISO" "$STAGE_SHA256" 1200
+```
+
+The helper prints a fresh proof UUID and storage directory. No guest login is required. It checks both files inside the generated NoCloud seed, hashes the read-only staging ISO and inspects the paused domain before resume. Inside that guest, cloud-init verifies the ISO again, installs its listed packages, and gives a locked, unprivileged local account its own rootless Podman store. That worker checks the image config ID and runs the staged synthetic checkout and Gradle build. The runner archive stays on the ISO.
+
+Require host exit zero, a JSON receipt with the printed UUID, expected ISO digest, `result=pass`, `phase=complete` and `guest_exit=0`, followed by confirmation that the proof VM is absent. Guest failure records its phase. A missing valid serial result returns 124 after the configured receipt wait. Download and seed preparation precede that wait. A host-side setup failure can stop before a guest receipt exists. The helper retains the overlay and logs for inspection.
+
+```bash
+# Use the fresh proof UUID printed by --prove.
+sudo tail -n 60 "/var/lib/libvirt/images/offline-proof-$PROOF_UUID/proof.serial"
+sudo cat "/var/lib/libvirt/images/offline-proof-$PROOF_UUID/receipt.json"
+sudo bash tools/tower/ci/tower-offline-boot.sh --proof-cleanup "$PROOF_UUID"
+```
+
+If automatic retirement reports an error, inspect `sudo virsh -c qemu:///system dominfo "$PROOF_UUID"`. Confirm the exact name `offline-proof-$PROOF_UUID` and matching overlay before stopping that UUID and repeating cleanup. Offline controller fixtures run with `bash tools/tower/ci/test-offline-proof.sh` using Bash, jq, libxml2-utils, cloud-image-utils and genisoimage.
+
 ## Render the link before selecting an uplink
 
 The runner guest's **only** peer is an independent disposable proxy VM on a dedicated libvirt L2 segment. The proxy has its own separately approved upstream path. Supply an unused eight-hex-digit tag, two unused distinct 10/8 IPv4 addresses and an unprivileged port. Coordinate addresses and link names with the controller. The script writes a new directory and performs no network operation.
