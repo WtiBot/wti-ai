@@ -147,8 +147,17 @@ if [[ -e "$registrar" || -L "$registrar" ]]; then
         die "registrar record $registrar is unreadable ($1); reconcile this agent's last turn with the host, then move the record aside and rerun" 79
     }
     [[ -f "$registrar" && ! -L "$registrar" && -r "$registrar" ]] || bad_record 'not a readable regular file'
-    unresolved=$(jq -ce '
+    unresolved=$(jq -ce --arg agent "$agent" '
+        def str: type == "string";
+        def turnrec: type == "object" and (.turn | str) and .turn != "" and (.runId | str)
+                     and (.state | str) and (.detail // "" | str);
         if type != "object" then error("not an object")
+        # Every field record() writes must be there with its type, for this agent, or the record is
+        # not one this launcher finished writing.
+        elif .version != 1 or .agent != $agent or ((.runId | str) and .runId != "" | not)
+             or ((.startedAt | str) and (.updatedAt | str) | not) or (has("unresolved") | not)
+             or (.unresolved != null and (.unresolved | turnrec | not))
+        then error("incomplete record")
         # Only a complete record this launcher wrote is trusted: a known state, a string turn, and a
         # turn for any record that was checking in. Anything else may hide an admitted turn.
         elif (.state | type) != "string"
