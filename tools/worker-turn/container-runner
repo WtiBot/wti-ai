@@ -4,8 +4,11 @@
 # The gate invokes this with no arguments, an empty environment and the validated snapshot on stdin.
 # It reads the worker id from the snapshot, looks up that worker's root-owned config for the image,
 # and starts one container with only that worker's credentials (read-only) and workspace mounted.
-# Exit 64 = bad snapshot or missing setup; 65 = snapshot doesn't assign the run's quest;
-# 69 = no rootless podman.
+# Exit codes it returns (and only these, so the launcher can tell who stopped the turn):
+#   0, 10, 11 = the worker's own result (turn closed / quest done or handed off / blocked)
+#   64 = bad snapshot or missing/unsafe setup   65 = snapshot doesn't assign the run's quest
+#   69 = no rootless podman                     70 = the worker failed (any other container exit)
+#   73 = a container for this worker is still running   143 = cancelled (TERM from the gate)
 # DRAFT (Dooit, WORKER-STATUS-01 01.8); Sys owns review. See README "wtibot-launch".
 set +x
 set -euo pipefail
@@ -16,8 +19,10 @@ snapshot=$(head -c 262145)
 worker=$(jq -er '.workerId' <<<"$snapshot") || exit 64
 turn=$(jq -er '.turnId' <<<"$snapshot") || exit 64
 run=$(jq -er '.runId' <<<"$snapshot") || exit 64
+# No colon in a worker id: it becomes a container name and part of colon-separated -v arguments.
+worker_id='^[a-z0-9][a-z0-9._-]{0,99}$'
 id='^[a-z0-9][a-z0-9._:-]{0,127}$'
-[[ "$worker" =~ $id && "$run" =~ $id && "$turn" =~ ^[a-f0-9-]{36}$ ]] || exit 64
+[[ "$worker" =~ $worker_id && "$run" =~ $id && "$turn" =~ ^[a-f0-9-]{36}$ ]] || exit 64
 
 # Quest binding: wtibot-launch wrote the requested quest for this run. Refuse the turn (65) unless
 # the admitted snapshot assigns that quest, and hand the worker only that quest and its waits.
@@ -30,15 +35,33 @@ snapshot=$(jq -ce --arg q "$quest" '
     | .assignments |= map(select(.questId == $q))
     | .waitingOnMe |= map(select(.questId == $q))' <<<"$snapshot") || exit 65
 
+# The config must be a protected file by the same rule wtibot-launch applies (the runner can be
+# invoked without the launcher, so it checks again): root-owned, not group/world writable, not a
+# symlink, and every parent up to / root-owned, not a symlink and not writable (sticky dirs allowed).
+protected_file() {
+    local dir owner mode
+    [[ $1 == /* && -f $1 && ! -L $1 ]] || return 1
+    owner=$(stat -c '%u' -- "$1") && mode=$(stat -c '%a' -- "$1") || return 1
+    [[ $owner == 0 ]] && (( (8#$mode & 022) == 0 )) || return 1
+    dir=$1
+    while [[ $dir != / ]]; do
+        dir=$(dirname -- "$dir")
+        [[ ! -L $dir ]] || return 1
+        owner=$(stat -c '%u' -- "$dir") && mode=$(stat -c '%a' -- "$dir") || return 1
+        [[ $owner == 0 ]] && (( (8#$mode & 022) == 0 || (8#$mode & 01000) != 0 )) || return 1
+    done
+}
 conf="/etc/wtibot/workers/$worker.conf"
-[[ -f "$conf" && ! -L "$conf" && "$(stat -c '%U' -- "$conf")" == root ]] || exit 64
+protected_file "$conf" || exit 64
 setting() { sed -n "s/^$1=//p" -- "$conf" | tail -n 1; }
 # IMAGE must be pinned by digest, so the code that runs can't change behind a moving tag.
 image=$(setting IMAGE)
 [[ "$image" =~ ^[a-z0-9./_:-]+@sha256:[0-9a-f]{64}$ ]] || exit 64
 # NETWORK is "none" (no network at all) or the name of a podman network the operator created
 # with an egress allowlist (for example, only the model API). Never the default bridge.
+# An omitted NETWORK means none, as README "Prepare a worker" says.
 network=$(setting NETWORK)
+[[ -n "$network" ]] || network=none
 [[ "$network" == none || "$network" =~ ^wtibot-[a-z0-9-]{1,48}$ ]] || exit 64
 
 # Both directories are prepared by the operator (James) once per worker, before the first launch,
@@ -55,9 +78,24 @@ work="/var/lib/wtibot/work/$worker"
 runtime=/usr/bin/podman
 [[ -x "$runtime" ]] || exit 69
 
+# One container per worker at a time. A container left over from an earlier turn would share the
+# read-write workspace, so refuse (73) rather than start a second one.
+name="wtibot-$worker-${turn:0:8}"
+running=$("$runtime" ps -q --filter "name=^wtibot-${worker//./\\.}-[0-9a-f]{8}\$") || exit 69
+[[ -z "$running" ]] || exit 73
+
+# podman runs as a child we wait on, not via exec. Killing the podman client does not stop the
+# container, so on TERM (deadline or cancellation from the gate) stop the container by name:
+# TERM, then KILL after 5s. check-in's `timeout -k 15s` leaves time for this before it kills us.
+stop_container() {
+    "$runtime" stop -t 5 -- "$name" >/dev/null 2>&1 || "$runtime" kill -- "$name" >/dev/null 2>&1 || true
+}
+trap 'stop_container; wait 2>/dev/null; exit 143' TERM INT HUP
+
 # Only the worker's credentials (read-only) and workspace (read-write) enter the container.
-exec "$runtime" run --rm -i \
-    --name "wtibot-$worker-${turn:0:8}" \
+rc=0
+"$runtime" run --rm -i \
+    --name "$name" \
     --userns=keep-id --cap-drop=ALL --security-opt=no-new-privileges \
     --network="$network" --pull=never \
     --pids-limit=512 --memory=4g --cpus=2 \
@@ -65,4 +103,11 @@ exec "$runtime" run --rm -i \
     -v "$creds:/run/wtibot/creds:ro" \
     -v "$work:/work:rw" -w /work \
     -e WTIBOT_WORKER="$worker" -e WTIBOT_TURN="$turn" \
-    "$image" <<<"$snapshot"
+    "$image" <<<"$snapshot" &
+wait "$!" || rc=$?
+# The worker's own results pass through; anything else is reported as "worker failed" (70), so a
+# worker can never return a code the launcher reads as a gate or runner refusal.
+case $rc in
+    0|10|11) exit "$rc" ;;
+    *) printf 'container-runner: worker container exited %s\n' "$rc" >&2; exit 70 ;;
+esac

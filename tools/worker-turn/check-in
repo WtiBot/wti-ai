@@ -69,6 +69,7 @@ observation() {
     fi
 }
 # Exit 75 means "blocked before the worker ran"; the launcher shows that as a blocked turn.
+# Exit 76 (below) means the worker ran but its clock-out was not confirmed.
 blocked() { observation "$1"; exit 75; }
 # Every host call is bounded, so a hung host blocks the turn instead of hanging it.
 call_host() { timeout -k 1s 3s "$host" "$@" 2>/dev/null; }
@@ -128,20 +129,39 @@ fi
 
 # The host-installed launcher is responsible for switching to the separately isolated worker.
 # Do not pass host environment or the host's inherited file descriptors to that launcher.
-rc=0
+#
+# The runner runs as a child we wait on, so a TERM/INT/HUP sent to this gate (for example by the
+# launcher being stopped) is forwarded to it, and the turn still reaches clock-out with the runner's
+# real exit status. The trap is installed before the child starts, so no signal falls in a gap.
+# TERM gives the runner up to 15s to stop its container before timeout kills it.
+cancelled=0 child=
+cancel() { cancelled=1; [[ -z "$child" ]] || kill -TERM "$child" 2>/dev/null || true; }
+trap cancel TERM INT HUP
 (
+    trap - TERM INT HUP
     for path in /proc/"$BASHPID"/fd/*; do
         fd=${path##*/}
         if [[ "$fd" =~ ^[0-9]+$ ]] && (( fd > 2 )); then exec {fd}<&- || exit 126; fi
     done
-    exec env -i PATH=/usr/bin:/bin LC_ALL=C timeout -k 1s "$turn_seconds" "$runner"
-) <<<"$snapshot" || rc=$?
+    exec env -i PATH=/usr/bin:/bin LC_ALL=C timeout -k 15s "$turn_seconds" "$runner"
+) <<<"$snapshot" &
+child=$!
+(( cancelled == 0 )) || kill -TERM "$child" 2>/dev/null || true
+rc=0
+wait "$child" || rc=$?
+# A trapped signal interrupts `wait` early; keep waiting until the runner has really exited.
+while kill -0 "$child" 2>/dev/null; do rc=0; wait "$child" || rc=$?; done
+trap - TERM INT HUP
 
 # This is a host lifecycle receipt, not a model-advertised status, mail ACK, or report.
+# Exit 76 (not 75) means the worker DID run but its clock-out wasn't confirmed, so the launcher can
+# tell it apart from a turn that was refused before anything ran.
 if ! call_host clock-out "$worker" "$run" "$turn" "$revision" "$rc" >/dev/null; then
-    blocked 'blocked: worker ended but clock-out was not confirmed'
+    observation "blocked: worker ended (exit $rc) but clock-out was not confirmed"
+    exit 76
 fi
-if (( rc == 0 )); then observation 'admitted; closed'
+if (( cancelled )); then observation "admitted; cancelled (exit $rc)"
+elif (( rc == 0 )); then observation 'admitted; closed'
 else observation "admitted; stopped (exit $rc)"
 fi
 exit "$rc"

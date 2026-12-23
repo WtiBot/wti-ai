@@ -28,8 +28,12 @@ die() { printf 'wtibot-launch: %s\n' "$1" >&2; exit "${2:-2}"; }
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
 (( $# == 2 )) || { usage >&2; exit 2; }
 agent=$1 quest=$2
+# An agent id names a container and podman mounts, so no colon, and at most 100 characters so the
+# run id built from it (agent + 26 characters) stays within check-in's 128-character limit.
+agent_id='^[a-z0-9][a-z0-9._-]{0,99}$'
 id='^[a-z0-9][a-z0-9._:-]{0,127}$'
-[[ "$agent" =~ $id && "$quest" =~ $id ]] || die 'agent and quest must be short lowercase ids'
+[[ "$agent" =~ $agent_id ]] || die 'agent must be a lowercase id: a-z 0-9 . _ - (no colon), at most 100 characters'
+[[ "$quest" =~ $id ]] || die 'quest must be a short lowercase id'
 
 # --- Who is running this ---------------------------------------------------------------------
 # No environment can relocate or relax this launcher. The test suite runs a copy in which the
@@ -126,15 +130,28 @@ record() {
     chmod 644 -- "$tmp"   # the app's registrar view reads it; it holds no secrets
     mv -f -- "$tmp" "$registrar"
 }
-trap 'record stopped "" "launcher interrupted"; exit 130' INT TERM
+# Stopping the launcher (TERM/INT/HUP) forwards the signal to the running check-in, which stops the
+# worker's container and still clocks the turn out. The launcher waits for that, records both the
+# interruption and the turn's result, then exits and releases the lock.
+interrupted=0 child=
+interrupt() { interrupted=1; [[ -z "$child" ]] || kill -TERM "$child" 2>/dev/null || true; }
+trap interrupt TERM INT HUP
 record starting
 
 # --- Turn loop -------------------------------------------------------------------------------
-# Exit codes from check-in (75) and from the worker's container entry point (others):
-#    0 = turn closed, more work     10 = quest done or handed off
-#   11 = worker is blocked          75 = check-in refused (stale, missing or unconfirmed)
-#   65 = the admitted snapshot did not assign the requested quest (container-runner)
+# Exit codes, and who produced them:
+#   worker (passed through by container-runner):
+#      0 = turn closed, more work     10 = quest done or handed off     11 = worker is blocked
+#   container-runner:
+#     64 = bad snapshot or unsafe setup   65 = snapshot did not assign the requested quest
+#     69 = no rootless podman             70 = the worker failed (container exited otherwise)
+#     73 = an earlier container for this worker is still running
+#   check-in:
+#     75 = refused before anything ran (stale, missing or unconfirmed)
+#     76 = the worker ran, but its clock-out was not confirmed
+#    124 = the turn hit TURN_SECONDS
 for (( n = 1; n <= max_turns; n++ )); do
+    (( interrupted == 0 )) || break
     # The host names the current authoritative revision; the gate checks the snapshot against it.
     if ! revision=$(timeout -k 1s 5s "$host" revision "$agent" "$run" 2>/dev/null) \
         || ! [[ "$revision" =~ ^[a-f0-9]{40}$ ]]; then
@@ -144,17 +161,38 @@ for (( n = 1; n <= max_turns; n++ )); do
     turn=$(cat /proc/sys/kernel/random/uuid)
     record checking-in "$turn"
 
-    rc=0
     "$checkin" "$host" "$runner" "$reporter" "$agent" "$run" "$turn" "$revision" \
-        "$max_age" "$turn_seconds" || rc=$?
+        "$max_age" "$turn_seconds" &
+    child=$!
+    (( interrupted == 0 )) || kill -TERM "$child" 2>/dev/null || true
+    rc=0
+    wait "$child" || rc=$?
+    # A trapped signal interrupts `wait` early; keep waiting until check-in has really finished.
+    while kill -0 "$child" 2>/dev/null; do rc=0; wait "$child" || rc=$?; done
+    child=
 
     case $rc in
-        0)  record working "$turn" "turn $n closed" ;;
-        10) record done "$turn" 'quest done or handed off'; exit 0 ;;
-        11) record blocked "$turn" 'worker reported blocked'; exit 0 ;;
-        65) record blocked "$turn" "snapshot does not assign quest $quest"; exit 65 ;;
-        75) record blocked "$turn" 'check-in refused: stale, missing or unconfirmed'; exit 75 ;;
-        *)  record stopped "$turn" "turn exited $rc"; exit "$rc" ;;
+        0)   result="turn $n closed" ;;
+        10)  result='quest done or handed off' ;;
+        11)  result='worker reported blocked' ;;
+        64)  result='runner refused: bad snapshot or unsafe setup' ;;
+        65)  result="snapshot does not assign quest $quest" ;;
+        69)  result='runner refused: rootless podman unavailable' ;;
+        70)  result='worker failed' ;;
+        73)  result='an earlier container for this agent is still running' ;;
+        75)  result='check-in refused: stale, missing or unconfirmed' ;;
+        76)  result='worker ended; clock-out unconfirmed' ;;
+        124) result='turn hit TURN_SECONDS' ;;
+        *)   result="turn exited $rc" ;;
+    esac
+    if (( interrupted )); then record stopped "$turn" "launcher interrupted; $result"; exit 130; fi
+    case $rc in
+        0)        record working "$turn" "$result" ;;
+        10)       record done "$turn" "$result"; exit 0 ;;
+        11)       record blocked "$turn" "$result"; exit 0 ;;
+        65|75|76) record blocked "$turn" "$result"; exit "$rc" ;;
+        *)        record stopped "$turn" "$result"; exit "$rc" ;;
     esac
 done
+if (( interrupted )); then record stopped "" 'launcher interrupted'; exit 130; fi
 record stopped "" "reached MAX_TURNS=$max_turns"
