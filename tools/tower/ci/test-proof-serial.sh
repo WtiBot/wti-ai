@@ -27,6 +27,10 @@ if [[ ${1:-} == --with-tty ]]; then
     # stable device name to a second live PTY after the first master closes.
     rm "$serial"
     if [[ $mode != undelivered ]]; then ln -s "$live" "$serial"; fi
+    if [[ $mode == runner ]]; then
+        export proof_marker=TOWER_RUNNER_V1
+        export receipt_pins=" $runner_version $runner_digest"
+    fi
     phase=complete
     trap 'rc=$?; trap - EXIT; finish_proof "$rc" "$serial" "$log"; exit $?' EXIT
     if [[ $mode == fail ]]; then phase=packages; exit 37; fi
@@ -38,20 +42,23 @@ trap 'rm -rf -- "$work"' EXIT
 export proof_test="$here/test-proof-serial.sh" uuid=11111111-1111-4111-8111-111111111111
 sha=$(printf '%064d' 7)
 export sha
-for mode in pass fail undelivered; do
+source "$here/tower-offline-boot.sh"
+export runner_version runner_digest
+for mode in pass fail undelivered runner; do
     export mode case_dir="$work/$mode"
     mkdir "$case_dir"
     rc=0
     SHELL=/bin/bash timeout -k 1 12 script -qec 'exec bash "$proof_test" --with-tty' /dev/null         < /dev/null > "$case_dir/proof.serial" || rc=$?
     grep -Fxq AFTER "$case_dir/guest.log"
-    seen=$(source "$here/tower-offline-boot.sh"; export dir=$case_dir expected_sha=$sha; proof_serial)
+    seen=$(if [[ $mode == runner ]]; then runner_lane; fi; export dir=$case_dir expected_sha=$sha; proof_serial)
     case $mode in
-        pass) [[ $rc == 0 && $seen == 'pass complete 0' ]] ;;
+        pass|runner) [[ $rc == 0 && $seen == 'pass complete 0' ]] ;;
         fail) [[ $rc == 37 && $seen == 'fail packages 37' ]] ;;
         undelivered) [[ $rc == 1 && -z $seen && ! -e $case_dir/ttyS0 ]]
             grep -Fxq 'Final serial delivery failed.' "$case_dir/guest.log" ;;
     esac
     marker="TOWER_PROOF_V1 $uuid $sha ${seen:-pass complete 0}"
+    if [[ $mode == runner ]]; then marker="TOWER_RUNNER_V1 $uuid $sha $seen $runner_version $runner_digest"; fi
     grep -Fxq "$marker" "$case_dir/guest.log"
     echo "PASS stale tty EIO, guest log retained, delivery=$mode exit=$rc"
 done

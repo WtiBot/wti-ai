@@ -37,7 +37,13 @@ case "$1" in
         case $scenario in
             pass) printf 'TOWER_PROOF_V1 %s %s pass complete 0\r\n' "$id" "$expected_sha" >> proof.serial ;;
             fail) printf 'TOWER_PROOF_V1 %s %s fail packages 37\n' "$id" "$expected_sha" >> proof.serial ;;
-            timeout) : ;;
+            timeout) printf 'TOWER_RUNNER_V1 %s %s pass complete 0 %s %s\n' "$id" "$expected_sha" "$runner_version" "$runner_digest" >> proof.serial ;;
+            runner|mixed)
+                printf 'TOWER_PROOF_V1 %s %s pass complete 0\n' "$id" "$expected_sha" >> proof.serial
+                printf 'TOWER_RUNNER_V1 %s %s pass complete 0 %s %064d\n' "$id" "$expected_sha" "$runner_version" 0 >> proof.serial
+                if [[ $scenario == runner ]]; then
+                    printf 'TOWER_RUNNER_V1 %s %s pass complete 0 %s %s\n' "$id" "$expected_sha" "$runner_version" "$runner_digest" >> proof.serial
+                fi ;;
             *) exit 78 ;;
         esac ;;
     list) [[ "$*" == 'list --all --uuid' ]]; echo "$old"; if [[ -f active ]]; then cat active; fi ;;
@@ -52,7 +58,8 @@ launch() (
     # isoinfo, xmllint, the receipt parser, retirement trap and CLI proof body run here.
     source "$here/tower-offline-boot.sh"
     PATH="$work/bin:$test_path"
-    export scenario=$1
+    export scenario=$1 runner_version runner_digest
+    if [[ $scenario == runner || $scenario == mixed ]]; then runner_lane; fi
     # The sourced proof driver reads these settings.
     # shellcheck disable=SC2034
     parent="$work/storage" kind=proof cpus=2 ram=4096 self="$here/tower-offline-boot.sh"
@@ -60,7 +67,7 @@ launch() (
     prepare_overlay() { : > overlay.qcow2; }
     prove "$work/input.iso" "${2:-$expected_sha}" 2
 )
-for scenario in pass fail timeout nic digest; do
+for scenario in pass fail timeout nic digest runner mixed; do
     rc=0
     # Invoke in a fresh shell so condition tests in this driver cannot disable errexit
     # inside the proof under test.
@@ -80,16 +87,21 @@ for scenario in pass fail timeout nic digest; do
             grep -Fxq '  - [systemctl, mask, --now, serial-getty@ttyS0.service]' "$dir/user-data"
             grep -Fxq 'users: []' "$dir/user-data"; grep -Fxq 'ssh_pwauth: false' "$dir/user-data" ;;
         fail) [[ $rc == 1 ]]; jq -e '.phase=="packages" and .guest_exit==37' "$dir/receipt.json" >/dev/null ;;
-        timeout) [[ $rc == 124 ]] ;;
+        timeout) [[ $rc == 124 ]]; jq -e '.schema=="tower-offline-proof-v1" and (has("expected_runner_sha256")|not)' "$dir/receipt.json" >/dev/null ;;
+        runner|mixed)
+            grep -Eq 'exec bash /usr/local/libexec/tower-proof [^ ]+ [0-9a-f]{64} 2\.338\.2 [0-9a-f]{64}' "$dir/user-data"
+            jq -e '.schema=="tower-offline-runner-v1" and .expected_runner_version=="2.338.2" and (.expected_runner_sha256|length)==64' "$dir/receipt.json" >/dev/null
+            if [[ $scenario == runner ]]; then [[ $rc == 0 ]]; jq -e '.result=="pass" and .guest_exit==0' "$dir/receipt.json" >/dev/null
+            else [[ $rc == 124 ]]; jq -e '.result=="timeout"' "$dir/receipt.json" >/dev/null; fi ;;
         nic) [[ $rc != 0 && ! -s $dir/proof.serial ]]; grep -q 'Unexpected guest device' "$work/nic.log" ;;
         digest) [[ $rc != 0 && ! -e $dir/seed.iso && ! -e $dir/overlay.qcow2 ]] ;;
     esac
     [[ ! -e $dir/active ]]
     echo "PASS host scenario=$scenario exit=$rc"
 done
-[[ $(sort -u "$work/retired" | wc -l) == 4 ]]
+[[ $(sort -u "$work/retired" | wc -l) == 6 ]]
 if grep -Fxq "$old" "$work/retired"; then exit 1; fi
-echo 'PASS four exact fresh UUID retirements; unrelated fixture VM preserved'
+echo 'PASS six exact fresh UUID retirements; unrelated fixture VM preserved'
 
 interactive_seed=$(bash "$here/tower-offline-boot.sh" --preview-seed)
 [[ $interactive_seed != *serial-getty* && $interactive_seed == *'name: trial'* ]]

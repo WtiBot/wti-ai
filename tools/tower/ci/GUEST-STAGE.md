@@ -69,6 +69,38 @@ sudo bash tools/tower/ci/tower-offline-boot.sh --proof-cleanup "$PROOF_UUID"
 
 If automatic retirement reports an error, inspect `sudo virsh -c qemu:///system dominfo "$PROOF_UUID"`. Confirm the exact name `offline-proof-$PROOF_UUID` and matching overlay before stopping that UUID and repeating cleanup. Offline controller fixtures run with `bash tools/tower/ci/test-offline-proof.sh` using Bash, jq, libxml2-utils, cloud-image-utils and genisoimage.
 
+## Tokenless runner startup
+
+Use the existing verified stage ISO and a fresh disposable guest. From the reviewed checkout on the KVM host:
+
+```bash
+sudo bash tools/tower/ci/tower-offline-boot.sh --prove-runner "$STAGE_ISO" "$STAGE_SHA256" 1200
+```
+
+The seed prepares the same locked `towerproof` account and user systemd session and verifies rootless Podman on cgroup v2. The worker rehashes the pinned GitHub linux-x64 archive, validates the member names, types and modes, and extracts only the runner binary tree and checkout Node executables under a fresh private directory. It checks the native ELF dependencies, loads the staged TLS, compression and Kerberos libraries in a separate process, and requires the managed runtime and ICU libraries to initialize during `Runner.Listener --version`. The version command uses an empty environment, disposable home and a 45-second timeout. Package resolution errors and missing libraries go to the guest proof log. The runner stays unconfigured.
+
+Accept a host exit of zero, VM retirement, and a fresh `tower-offline-runner-v1` receipt with the matching UUID, ISO hash, release version, archive hash, `pass complete 0`. The host checks all six identity/result fields and both runner pins on the serial line. Cleanup uses the printed `--proof-cleanup` command. The regular `--prove` command still emits the original Gradle receipt. A separate non-root Linux release test runs with `bash tools/tower/ci/test-runner-runtime.sh /absolute/path/to/actions-runner-linux-x64-2.338.2.tar.gz` on a machine allowing private user/network namespaces. [Pinned release](https://github.com/actions/runner/releases/tag/v2.338.2) · [Version-only code path](https://github.com/actions/runner/blob/v2.338.2/src/Runner.Listener/Runner.cs)
+
+## Egress review for the private synthetic job
+
+**Hold deployment of the rendered proxy.** Its `.blob.core.windows.net` ACL permits any Azure storage tenant. Its `.actions.githubusercontent.com` ACL permits the full Actions service suffix. The isolated network XML also creates a Linux bridge; a literal ban on all bridging requires a separately reviewed point-to-point link. Neither the guest nor the proxy should use the libvirt default network, bridge to a physical LAN, or inherit ordinary host NAT.
+
+| Job operation | Dependency and approval boundary |
+|---|---|
+| Job assignment and completion | GitHub documents `github.com`, `api.github.com` and the Actions service suffix. Approve exact control-plane FQDNs supported by evidence for this job and their validated DNS results. Endpoint rotation can block a tightly scoped run. |
+| Download action and check out source | The candidate pins `actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683` (v4.2.2, Node 20). Allow the required action distribution endpoint `codeload.github.com` and GitHub HTTPS for the private SHA checkout. Confirm action and workflow blobs at the approved private ref before any live trial. `fetch-depth: 1`, sparse paths and `persist-credentials: false` still require a temporary read token. |
+| Upload normal job logs | GitHub lists `results-receiver.actions.githubusercontent.com` and Azure Blob storage. Absence of explicit artifact, cache or summary steps does not eliminate log traffic. An exact independently approved storage FQDN, with a defined lifetime, must be available before allowing a blob destination. Record hostnames only. If the necessary name cannot be established or changes, leave the job blocked. |
+| Build and runner update | The offline build uses preloaded bytes. Leave registries, Ubuntu mirrors, package services, OIDC and runner-update hosts denied. An unsupported pinned runner or unexpected redirect requires new review. |
+
+GitHub's endpoints and CNAME targets can change. Its published endpoint classes do not identify the per-run storage account. A CONNECT allowlist authorizes a host and port, not a repository, URL path, TLS tenant or read-only operation. Shared GitHub hosts still require trusted code, a single reviewed manual commit, exclusive authorized writers/runners, `contents: read` and no job secrets or elevated token permissions. The future owner-side JIT credential belongs outside the job and build environment. Lower-case runner proxy variables must point to the single peer; review Git and Node proxy behavior independently. [GitHub endpoint classes](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#accessible-domains-by-function) · [GitHub proxy configuration](https://docs.github.com/en/actions/how-tos/manage-runners/use-proxy-servers) · [Pinned checkout manifest](https://github.com/actions/checkout/blob/11bd71901bbe5b1630ceea73d27597364c9af683/action.yml)
+
+**Acceptance before enrollment** requires independent enforcement on the proxy uplink plus evidence on both peers:
+
+1. Inspect guest and proxy `ip -br address`, `ip -4 route show table all` and `ip -6 route show table all`. The guest may reach only its literal proxy address/port, via a dedicated link. Verify the host has no reachable address or management service on that link. Record counters at the enforcing firewall. The current draft alone supplies no approved upstream.
+2. From the guest, attempt a direct TLS connection to an operator-controlled public canary with proxies disabled. Attempt UDP and TCP DNS to an operator-controlled resolver; all must be denied. DNS should occur only at the proxy through its designated resolver. Check A, AAAA and CNAME chains; deny private, link-local, loopback, reserved, home/public hairpin, tailnet, metadata and other guest ranges at connection time. Test controlled private and IPv6 canaries; use route inspection and drop counters for real management/metadata addresses. Include IPv4-mapped IPv6 and IPv6 link-local addresses. A failed ping or an empty default route alone is insufficient.
+3. Through the single approved proxy, test TLS name and certificate validation to each approved exact hostname on port 443. An HTTP 401/404 can establish transport only. Require explicit proxy denial for an unapproved GitHub service, unrelated public name, other blob account, numeric IPv4/IPv6 literals and alternate ports. Confirm forbidden attempts cannot leave the uplink; verify direct IPv6 bypass is blocked even when DNS supplies an AAAA answer.
+4. Record time, exact approved hostname, allowed/denied outcome and byte/packet counters only. The draft disables Squid access logging, so counters alone cannot identify a required storage hostname. Any later diagnostic logging must exclude authorization headers, tokens, JIT data and signed URL paths/query strings. A live tenanted job/log upload would require separate owner action; transport tests alone cannot establish it.
+
 ## Render the link before selecting an uplink
 
 The runner guest's **only** peer is an independent disposable proxy VM on a dedicated libvirt L2 segment. The proxy has its own separately approved upstream path. Supply an unused eight-hex-digit tag, two unused distinct 10/8 IPv4 addresses and an unprivileged port. Coordinate addresses and link names with the controller. The script writes a new directory and performs no network operation.
@@ -83,7 +115,7 @@ squid -k parse -f "$PWD/review-link/squid.conf"
 
 **Owner decision before attaching anything:** identify the disposable proxy's independently filtered upstream interface/network. Require external enforcement that rejects host, LAN (including any publicly addressed local networks and the home's public IP), other guests, tailnet and metadata destinations over both IP families. Proxy-side DNS may use only the intended resolver; its clock needs a trusted time source. Allow its external connections only as required for HTTPS to the GitHub endpoint classes below. Keep packet forwarding disabled in the proxy VM; guest traffic terminates at Squid. If no such upstream is available, stop here. Tower's active `default` is outside this design.
 
-After owner review, on the controller ensure **all** generated network, bridge, tap and table names are unused and the guest and proxy are stopped or paused. Install the unique bridge nft table first, then create only the transient network:
+Only after the egress review above is satisfied and a revised policy is approved, on the controller ensure **all** generated network, bridge, tap and table names are unused and the guest and proxy are stopped or paused. Install the unique bridge nft table first, then create only the transient network:
 
 ```bash
 sudo nft -f review-link/link.nft

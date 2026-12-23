@@ -5,13 +5,19 @@ set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 uri=qemu:///system
+proof_marker=TOWER_PROOF_V1
+proof_schema=tower-offline-proof-v1
+# Public linux-x64 release asset verified by the stage builder.
+runner_version=2.338.2
+runner_digest=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
+runner_lane() { proof_marker=TOWER_RUNNER_V1; proof_schema=tower-offline-runner-v1; }
 parent=/var/lib/libvirt/images
 keyring=/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg
 signer=D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81
 url=https://cloud-images.ubuntu.com/releases/24.04/release
 image=ubuntu-24.04-server-cloudimg-amd64.img
 fail() { printf 'Stopped: %s\n' "$*" >&2; exit 1; }
-usage() { echo 'tower-offline-boot.sh --preflight | --boot [VCPUS RAM_MiB] | --check UUID | --cleanup UUID | --prove ISO SHA256 [TIMEOUT_SECONDS] | --proof-cleanup UUID | --preview | --preview-seed'; }
+usage() { echo 'tower-offline-boot.sh --preflight | --boot [VCPUS RAM_MiB] | --check UUID | --cleanup UUID | --prove ISO SHA256 [TIMEOUT_SECONDS] | --prove-runner ISO SHA256 [TIMEOUT_SECONDS] | --proof-cleanup UUID | --preview | --preview-seed'; }
 v() { virsh -c "$uri" "$@"; }
 uuid_ok() { [[ $1 =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]; }
 placement() {
@@ -161,7 +167,8 @@ cleanup() {
     printf 'PASS trial UUID absent and trial directory removed: %s\n' "$uuid"
 }
 proof_seed() {
-    local guest_script=$1 script_sha
+    local guest_script=$1 script_sha pins=""
+    if [[ $proof_marker == TOWER_RUNNER_V1 ]]; then pins=" $runner_version $runner_digest"; fi
     script_sha=$(sha256sum "$guest_script" | cut -d' ' -f1)
     cat <<YAML
 #cloud-config
@@ -182,33 +189,37 @@ write_files:
     encoding: b64
     content: $(base64 -w0 "$guest_script")
 runcmd:
-  - [bash, -ec, 'echo "$script_sha  /usr/local/libexec/tower-proof" | sha256sum --strict -c - || { echo "TOWER_PROOF_V1 $uuid $expected_sha fail seed 1" > /dev/ttyS0; exit 1; }; exec bash /usr/local/libexec/tower-proof $uuid $expected_sha']
+  - [bash, -ec, 'echo "$script_sha  /usr/local/libexec/tower-proof" | sha256sum --strict -c - || { echo "$proof_marker $uuid $expected_sha fail seed 1$pins" > /dev/ttyS0; exit 1; }; exec bash /usr/local/libexec/tower-proof $uuid $expected_sha$pins']
 YAML
 }
 proof_serial() {
     # Validation is exact per invocation. Ignore partial lines and unrelated console output.
-    awk -v u="$uuid" -v h="$expected_sha" '
+    awk -v u="$uuid" -v h="$expected_sha" -v marker="$proof_marker" -v ver="$runner_version" -v digest="$runner_digest" '
         { sub(/\r$/, "") }
-        NF==6 && $1=="TOWER_PROOF_V1" && ("u"$2)==("u"u) && ("h"$3)==("h"h) &&
+        ((marker=="TOWER_PROOF_V1" && NF==6) || (marker=="TOWER_RUNNER_V1" && NF==8 && $7==ver && ("d"$8)==("d"digest))) && $1==marker && ("u"$2)==("u"u) && ("h"$3)==("h"h) &&
         (($4=="pass" && $5=="complete" && $6=="0") ||
          ($4=="fail" && $5~/^[a-z]+$/ && $6~/^[1-9][0-9]?[0-9]?$/ && $6<=255)) { print $4, $5, $6; exit }
     ' "$dir/proof.serial"
 }
 wait_for_proof() {
     local until=$((SECONDS + wait_seconds)) result verdict phase rc
+    local fields='{}'
+    if [[ $proof_marker == TOWER_RUNNER_V1 ]]; then
+        fields=$(jq -nc --arg v "$runner_version" --arg d "$runner_digest" '{expected_runner_version:$v,expected_runner_sha256:$d}')
+    fi
     while (( SECONDS < until )); do
         result=$(proof_serial)
         if [[ -n $result ]]; then
             read -r verdict phase rc <<< "$result"
-            jq -nc --arg uuid "$uuid" --arg sha "$expected_sha" --arg result "$verdict" --arg phase "$phase" --argjson rc "$rc" \
-                '{schema:"tower-offline-proof-v1",uuid:$uuid,iso_sha256:$sha,result:$result,phase:$phase,guest_exit:$rc}' | tee "$dir/receipt.json"
+            jq -nc --arg schema "$proof_schema" --argjson pins "$fields" --arg uuid "$uuid" --arg sha "$expected_sha" --arg result "$verdict" --arg phase "$phase" --argjson rc "$rc" \
+                '{schema:$schema,uuid:$uuid,iso_sha256:$sha,result:$result,phase:$phase,guest_exit:$rc} + $pins' | tee "$dir/receipt.json"
             [[ $verdict == pass ]] || return 1
             return
         fi
         sleep 1
     done
-    jq -nc --arg uuid "$uuid" --arg sha "$expected_sha" --argjson seconds "$wait_seconds" \
-        '{schema:"tower-offline-proof-v1",uuid:$uuid,iso_sha256:$sha,result:"timeout",wait_seconds:$seconds}' | tee "$dir/receipt.json"
+    jq -nc --arg schema "$proof_schema" --argjson pins "$fields" --arg uuid "$uuid" --arg sha "$expected_sha" --argjson seconds "$wait_seconds" \
+        '{schema:$schema,uuid:$uuid,iso_sha256:$sha,result:"timeout",wait_seconds:$seconds} + $pins' | tee "$dir/receipt.json"
     return 124
 }
 stop_proof() {
@@ -277,7 +288,7 @@ case ${1:-} in
     --preview-seed) [[ $# == 1 ]] || exit 2; user_data "!"; exit ;;
     --preview) [[ $# == 1 ]] || exit 2; placement 11111111-1111-4111-8111-111111111111; domain_xml; exit ;;
     --help|-h) usage; exit ;;
-    --preflight|--boot|--cleanup|--check|--prove|--proof-cleanup) ;;
+    --preflight|--boot|--cleanup|--check|--prove|--prove-runner|--proof-cleanup) ;;
     *) usage >&2; exit 2 ;;
 esac
 (( EUID == 0 )) || fail 'Run the reviewed host command with sudo.'
@@ -287,7 +298,10 @@ case $1 in
         if [[ $# == 3 ]]; then cpus=$2; ram=$3; else [[ $# == 1 ]] || exit 2; fi
         [[ $cpus =~ ^[1-4]$ && $ram =~ ^[1-9][0-9]{3}$ ]] && (( ram >= 1024 && ram <= 8192 )) || fail 'Use 1-4 CPUs and 1024-8192 MiB.'
         boot ;;
-    --prove) [[ $# == 3 || $# == 4 ]] || exit 2; kind=proof; cpus=2; ram=4096; shift; prove "$@" ;;
+    --prove|--prove-runner)
+        [[ $# == 3 || $# == 4 ]] || exit 2
+        if [[ $1 == --prove-runner ]]; then runner_lane; fi
+        kind=proof; cpus=2; ram=4096; shift; prove "$@" ;;
     --proof-cleanup) [[ $# == 2 ]] || exit 2; kind=proof; placement "$2"; cleanup ;;
     --check|--cleanup)
         [[ $# == 2 ]] || exit 2; placement "$2"
