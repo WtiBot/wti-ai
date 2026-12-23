@@ -4,6 +4,27 @@ Use this only for a single manually dispatched synthetic build in an owner-contr
 
 ## 1. Prepare one disposable Linux VM
 
+### Tower host tooling
+
+On the Ubuntu Tower, confirm VT-x is enabled and `/dev/kvm` exists. If these tools are already installed, skip the install. Otherwise the host operator runs:
+
+```bash
+sudo apt-get update && sudo apt-get install --no-install-recommends \
+  qemu-system-x86 qemu-utils cloud-image-utils libvirt-clients libvirt-daemon-system jq libxml2-utils
+```
+
+Then verify the KVM device, local QEMU driver and existing virtual networks without starting a guest:
+
+```bash
+test -c /dev/kvm && qemu-system-x86_64 --version | head -n 1
+sudo virsh -c qemu:///system domcapabilities --virttype kvm >/dev/null
+sudo virsh -c qemu:///system net-list --all
+```
+
+This is host-side preparation only. Do not grant `wti-ci` membership in host `kvm`, `libvirt` or `sudo`. The host operator controls libvirt, and the guest runner remains a separate non-admin identity. Installing host tooling does not register a GitHub runner or approve use of a default NAT network for the trial.
+
+### Guest and disposable storage
+
 Use a verified read-only guest base and a fresh qcow2 overlay. Put the overlay and all per-run writable guest state in a unique directory directly under a stable, access-controlled parent. Prefer a transient libvirt domain. Record its UUID, local libvirt URI, directory, overlay and a dedicated filtered libvirt network. Keep evidence in a separate private directory on the controller. Use a serial PTY console with logging disabled. Review live XML for unexpected devices, firmware/NVRAM, TPM, snapshots, backing chains, sockets, writable files and host shares. Account for **every** writable path at teardown. Use an unprivileged QEMU process under the normal host confinement policy.
 
 Inside the guest, prepare the administrator-verified runner release, empty runner/work directories and a separate non-admin worker with working user systemd, cgroup v2 delegation, subids, rootless local Podman, jq and Git. Stage the exact hosted-confirmed digest in that worker's store. Use the local engine directly. Keep the worker separate from the live agent and exclude keys, host sockets, credentials, devices and production data. Run the hosted-confirmed `verify.sh --image "$SMOKE_IMAGE"` in this **disposable guest** before registration. Keep the receipt outside the guest and start the runner with an empty workspace. The worker must have sufficient quota for the verifier's two CPUs and two GiB container limit.
