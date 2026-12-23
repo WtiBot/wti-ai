@@ -1,0 +1,8 @@
+plugins { id 'groovy' }
+repositories { mavenCentral() }
+dependencies { testImplementation 'org.spockframework:spock-core:2.4-groovy-3.0' }
+dependencies { testImplementation "org.codehaus.groovy:groovy-json:3.0.25" }
+tasks.named('test') {
+    useJUnitPlatform()
+    inputs.file('host')
+}

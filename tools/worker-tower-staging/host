@@ -1,0 +1,97 @@
+#!/bin/bash
+# One credential-free fixture for stock launcher #1, not a production authority.
+set -euo pipefail
+export PATH=/usr/bin:/bin LC_ALL=C
+umask 077
+state=/var/lib/wtibot/tower-staging-synthetic
+runs=/var/lib/wtibot/runs
+runtime=/usr/bin/podman
+expected_user=wti-bot
+runtime_base=/run/user
+worker=synthetic-worker
+quest=synthetic-add
+revision=9cd69075e0ecd2f0c9082d30a99a8bdd2205cd80
+uid=$(id -u)
+fail() { printf 'Tower synthetic HOST refused: %s\n' "$1" >&2; exit 1; }
+[[ $(id -un) == "$expected_user" ]] || fail identity
+[[ $# -ge 3 && $2 == "$worker" &&
+   $3 =~ ^synthetic-worker-[a-z0-9]{8,24}-[0-9a-f]{8}$ ]] || fail identity
+action=$1 run=$3 turn=${4-}
+[[ -d $state && ! -L $state && $(stat -c '%u %a' -- "$state") == "$uid 700" ]] || fail state
+lock="$state/one.lock"
+[[ -f $lock && ! -L $lock && $(stat -c '%u %a' -- "$lock") == "$uid 600" ]] || fail lock
+exec 9<"$lock"
+flock -n -x 9 || fail busy
+record="$state/attempt.json"
+[[ ! -L $record ]] || fail existing-state
+snapshot() {
+    jq -acn --arg w "$worker" --arg q "$quest" --arg r "$run" --arg t "$turn" \
+        --arg v "$revision" --argjson now "$1" \
+        '{version:1,workerId:$w,runId:$r,turnId:$t,revision:$v,checkedAt:$now,messages:[],
+        assignments:[{questId:$q,ownerId:$w,summary:"One credential-free Tower staging fixture",state:"ready"}],
+        waitingOnMe:[]}'
+}
+write_record() {
+    local tmp
+    tmp=$(mktemp "$state/new.XXXXXXXX") || fail write
+    printf '%s\n' "$1" >"$tmp" && sync -f "$tmp" && mv -T -- "$tmp" "$record" && sync -f "$state" || fail write
+}
+if [[ $action == revision ]]; then
+    [[ $# == 3 && ! -e $record ]] || fail existing-state
+    write_record "$(jq -cn --arg r "$run" --arg v "$revision" '{phase:"reserved",runId:$r,revision:$v}')"
+    printf '%s\n' "$revision"
+    exit 0
+fi
+[[ $# -ge 5 && $5 == "$revision" &&
+   $turn =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ &&
+   -f $record && ! -L $record && $(stat -c '%u %a' -- "$record") == "$uid 600" ]] || fail state
+same_run() {
+    jq -es --arg r "$run" --arg v "$revision" --arg p "$1" \
+        'length==1 and (.[0]|.runId==$r and .revision==$v and .phase==$p)' "$record" >/dev/null 2>&1
+}
+case $action in
+snapshot)
+    [[ $# == 5 ]] && same_run reserved || fail reservation
+    snapshot "$(date +%s)"
+    ;;
+admit)
+    [[ $# == 6 && $6 =~ ^[0-9a-f]{64}$ ]] && same_run reserved || fail reservation
+    # Read one small exact UTF-8 JSON body; refuse extra NUL/delimiter or oversize.
+    input=
+    if IFS= read -r -d '' -n 2049 input; then fail snapshot; fi
+    (( ${#input} <= 2048 )) || fail snapshot
+    checked=$(jq -ers 'select(length==1)|.[0].checkedAt|select(type=="number" and .==floor and .>=0 and .<4102444800)' <<<"$input" 2>/dev/null) || fail snapshot
+    now=$(date +%s)
+    (( checked<=now && checked>=now-30 )) || fail stale
+    canonical=$(snapshot "$checked")
+    [[ $(jq -ceS . <<<"$input" 2>/dev/null) == "$(jq -ceS . <<<"$canonical")" ]] || fail scope
+    hash=$(printf '%s' "$input" | sha256sum)
+    [[ $hash == "$6  -" ]] || fail digest
+    write_record "$(jq -cn --arg r "$run" --arg t "$turn" --arg v "$revision" --arg h "$6" --argjson at "$now" \
+        '{phase:"admitted",runId:$r,turnId:$t,revision:$v,snapshotSha256:$h,lastSeen:$at}')"
+    jq -acn --arg w "$worker" --arg r "$run" --arg t "$turn" --arg v "$revision" --arg h "$6" \
+        '{admitted:true,workerId:$w,runId:$r,turnId:$t,revision:$v,snapshotSha256:$h}'
+    ;;
+clock-out)
+    [[ $# == 6 && $6 =~ ^[0-9]{1,3}$ ]] && same_run admitted || fail admission
+    jq -e --arg t "$turn" '.turnId==$t' "$record" >/dev/null 2>&1 || fail turn
+    code=$6
+    status=0
+    home=$(getent passwd "$uid" | cut -d: -f6)
+    xdg="$runtime_base/$uid"
+    log="$runs/$run.$turn.log"
+    name="wtibot-$worker-${turn:0:8}"
+    if [[ $code == 10 && -d $home && ! -L $home && -d $xdg && ! -L $xdg &&
+          $(stat -c '%u %a' -- "$xdg") == "$uid 700" &&
+          -f $log && ! -L $log && $(stat -c '%u %a %s' -- "$log") == "$uid 600 29" ]] &&
+          cmp -s -- "$log" <(printf 'synthetic-add done result=42\n'); then
+        env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$home" XDG_RUNTIME_DIR="$xdg" \
+            timeout -k 1s 3s "$runtime" --remote=false container exists -- "$name" 9<&- >/dev/null 2>&1 || status=$?
+    fi
+    if ((status==1)); then phase=closed; cleanup=confirmed; else phase=unresolved; cleanup=unknown; fi
+    write_record "$(jq -c --arg p "$phase" --arg c "$cleanup" --arg code "$code" \
+        '.phase=$p|.cleanup=$c|.runnerExit=($code|tonumber)' "$record")"
+    [[ $phase == closed ]] || fail unresolved
+    ;;
+*) fail action ;;
+esac
