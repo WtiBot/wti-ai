@@ -162,6 +162,29 @@ class WorkerTurnCheckInSpec extends Specification {
         lines('observed').size() == 2
     }
 
+    def 'a runner that ends #runner is clocked out as 74, and a failed clock-out then exits #code'() {
+        given:
+        snapshot(TURN_A, REV_A, 'quest-new', 'message')
+        file('exit-code').text = runner
+        if (rejectClose) file('reject-close').createNewFile()
+
+        when:
+        def result = launch(TURN_A, REV_A)
+
+        then:
+        result.code == code
+        lines('admitted').size() == 1
+        lines('delivered').size() == 1
+        lines('closed') == (rejectClose ? [] : ["$TURN_A 74"])
+
+        where:
+        runner | rejectClose || code
+        '74'   | false       || 74
+        '137'  | false       || 74
+        '74'   | true        || 78
+        '137'  | true        || 78
+    }
+
     def 'a gate stopped #moment still clocks the admitted turn out'() {
         given:
         snapshot(TURN_A, REV_A, 'quest-new', 'message')
