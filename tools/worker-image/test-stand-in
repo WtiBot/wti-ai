@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+command -v jq >/dev/null
+export WTIBOT_WORKER=synthetic-worker WTIBOT_TURN=11111111-1111-4111-8111-111111111111
+fixture='{"version":1,"workerId":"synthetic-worker","runId":"synthetic-run","turnId":"11111111-1111-4111-8111-111111111111","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checkedAt":1,"messages":[{"id":"m","recipientId":"synthetic-worker","body":"INBOX_CANARY"}],"assignments":[{"questId":"synthetic-add","ownerId":"synthetic-worker","summary":"SUMMARY_CANARY","state":"assigned"}],"waitingOnMe":[]}'
+if [[ ${1-} == --fixture ]]; then printf "%s\n" "$fixture"; exit 0; fi
+(( $# == 0 )) || exit 64
+tmp=$(mktemp -d)
+trap 'rm -f "$tmp/out" "$tmp/err"; rmdir "$tmp"' EXIT
+check() {
+    local rc=0
+    ./stand-in >"$tmp/out" 2>"$tmp/err" || rc=$?
+    [[ $rc == "$2" && ! -s $tmp/err ]] || { echo "Failed $1 (exit $rc)" >&2; exit 1; }
+    if [[ $2 == 10 ]]; then
+        printf 'synthetic-add done result=42\n' | cmp -s - "$tmp/out"
+    else
+        [[ ! -s $tmp/out ]]
+    fi
+    echo "Passed $1"
+}
+check assigned 10 <<<"$fixture"
+check cross-turn 11 <<<"${fixture/11111111-/22222222-}"
+check wrong-worker 11 <<<"${fixture/synthetic-worker/another}"
+check wrong-owner 11 <<<"${fixture/ownerId\":\"synthetic-worker/ownerId\":\"another}"
+check wrong-quest 11 <<<"${fixture/synthetic-add/other}"
+check multiple 11 <<<"$fixture $fixture"
+check malformed 11 <<<"INBOX_CANARY"
+check empty 11 </dev/null
+printf '%s\0' "$fixture" | check nul 11
+printf '%-262144s' "$fixture" | check boundary 10
+printf '%-262145s' "$fixture" | check oversized 11

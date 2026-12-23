@@ -65,3 +65,51 @@ not locked. Build each optional layer separately after the base proof.
 Each CLI layer checks its own version during build. This does not authenticate
 or exercise a model turn. Production launch, credential delivery, dependency
 caching and network policy are separate review work.
+
+## One synthetic turn
+
+The optional `stand-in` target starts from the same build stage and copies
+only the static jq parser from the pinned upstream jq image and the Bash
+fixture. It has no provider CLI layer. Run the local contract checks with
+`tools/worker-image/test-stand-in` (Bash and jq). Build on a trusted rootless
+Podman host from the checkout root with a context containing just the script.
+
+```bash
+(
+  set -eu
+  context=$(mktemp -d)
+  trap 'rm -f "$context/stand-in"; rmdir "$context"' EXIT
+  install -m 0555 tools/worker-image/stand-in "$context/stand-in"
+  podman --remote=false build --network=none --http-proxy=false --target stand-in \
+    -t localhost/wtibot-worker-stand-in -f - "$context" < tools/worker-image/Containerfile
+)
+```
+
+Launcher #1 at 4d94fcb supplies WTIBOT_WORKER and WTIBOT_TURN and passes
+one validated, quest-filtered snapshot on stdin. For an attended synthetic
+test use worker `synthetic-worker`, quest `synthetic-add`, an empty wait list,
+empty credential and work directories, NETWORK=none and the reviewed local
+image by manifest digest. The fixture never reads either mount. It accepts
+at most 262144 bytes, checks the exact worker, turn UUID and single owned
+quest, then writes only `synthetic-add done result=42` to the runner log and
+exits 10 (done, launcher exits 0). A mismatch exits 11 (blocked) silently.
+The gate remains responsible for admission, schema, revision and freshness.
+No board, model, credential or extra turn is involved.
+
+For an isolated image check after build, use the canned snapshot below.
+Its timestamp is intentionally stale for the real gate. This checks the
+image entry point only. Expect the fixed line and container exit 10.
+
+```bash
+(
+  set -eu
+  rc=0
+  tools/worker-image/test-stand-in --fixture |
+    podman --remote=false run --rm -i --network=none --http-proxy=false --pull=never \
+      --read-only --image-volume=ignore --cap-drop=all --security-opt=no-new-privileges \
+      --userns=keep-id --user "$(id -u):$(id -g)" -w /work \
+      -e WTIBOT_WORKER=synthetic-worker -e WTIBOT_TURN=11111111-1111-4111-8111-111111111111 \
+      localhost/wtibot-worker-stand-in || rc=$?
+  test "$rc" = 10
+)
+```

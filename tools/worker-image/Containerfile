@@ -4,6 +4,14 @@ WORKDIR /home/gradle
 ENV HOME=/home/gradle GRADLE_USER_HOME=/home/gradle/cache
 CMD ["gradle", "--version"]
 
+FROM ghcr.io/jqlang/jq:1.7.1@sha256:096b83865ad59b5b02841f103f83f45c51318394331bf1995e187ea3be937432 AS parser
+FROM build AS stand-in
+WORKDIR /work
+COPY --from=parser /jq /usr/local/bin/jq
+COPY stand-in /opt/stand-in
+ENTRYPOINT ["/bin/bash", "/opt/stand-in"]
+CMD []
+
 FROM docker.io/library/node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e AS node
 FROM build AS cli
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
