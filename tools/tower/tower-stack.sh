@@ -106,17 +106,25 @@ put_file() {
     local path=$1 mode=$2 dir tmp
     dir=$(dirname -- "$path")
     [[ -d $dir && ! -L $dir ]] || die "$dir is missing or a symlink; review it by hand."
-    [[ ! -L $path ]] || die "$path is a symlink; review it by hand."
-    [[ ! -e $path || -f $path ]] || die "$path is not a regular file; review it by hand."
+    root_only "$dir"
+    no_link "$path"
     tmp=$(mktemp -- "$dir/.wtibot.XXXXXX")
     if ! { cat > "$tmp" && chmod "$mode" "$tmp" && mv -fT -- "$tmp" "$path"; }; then
         rm -f -- "$tmp"; die "Could not write $path."
     fi
 }
 # no_link PATH: stop if PATH is a symlink (dangling or not) or exists as anything but a regular file.
+# An existing file must also be root-owned and writable by nobody else, so no other account can
+# change it between this script's check and its use (apt reading the keyring, systemd the drop-in).
 no_link() {
     [[ ! -L $1 ]] || die "$1 is a symlink; review it by hand."
     [[ ! -e $1 || -f $1 ]] || die "$1 is not a regular file; review it by hand."
+    [[ ! -e $1 ]] || root_only "$1"
+}
+# root_only PATH: PATH is owned by root and not group/world writable.
+root_only() {
+    [[ $(stat -c %u -- "$1") == 0 ]] || die "$1 is not owned by root; review it by hand."
+    (( ( 8#$(stat -c %a -- "$1") & 8#022 ) == 0 )) || die "$1 is writable by others; review it by hand."
 }
 
 # set_default_args FILE ARGS -> make FILE's ARGS= line exactly ARGS. Refuses if FILE sets
@@ -289,23 +297,26 @@ ci_key() {
         [[ -d $home ]] || die "$home is missing or not a folder; review it by hand."
         [[ ! -e $ssh_dir || -d $ssh_dir ]] || die "$ssh_dir is not a folder; review it by hand."
     fi
+    # wti-ci owns its home, so it could swap a checked path for a symlink before root uses it.
+    # Every read and write below runs as wti-ci itself (as_ci): a swapped link then reaches only
+    # what wti-ci could already read or write, never a root-owned file.
     if [[ -e $ak ]]; then
         [[ -f $ak ]] || die "$ak is not a regular file; review it by hand."
-        if grep -qxF -- "$ci_line" "$ak"; then say "ok: the CI key is already authorized, restricted to $ci_source"; return; fi
-        if awk -v b="$ci_blob" '{ for (i = 1; i <= NF; i++) if ($i == b) f = 1 } END { exit !f }' "$ak"; then
+        if as_ci grep -qxF -- "$ci_line" "$ak"; then say "ok: the CI key is already authorized, restricted to $ci_source"; return; fi
+        if as_ci awk -v b="$ci_blob" '{ for (i = 1; i <= NF; i++) if ($i == b) f = 1 } END { exit !f }' "$ak"; then
             die "That key is already in $ak with other options; refusing to add a second line. Review it by hand."
         fi
     fi
     if [[ $mode == --dry-run ]]; then say "would: add the CI key to $ak, restricted to $ci_source, no PTY or forwarding"; return; fi
     [[ ! -L $ssh_dir ]] || die "$ssh_dir is a symlink; review it by hand."
-    [[ -d $ssh_dir ]] || install -d -o "$ci_user" -g "$ci_user" -m 0700 "$ssh_dir"
     say "+ add the CI key to $ak (restricted to $ci_source)"
-    if [[ -e $ak ]]; then
-        printf '%s\n' "$ci_line" >> "$ak"
-    else
-        install -o "$ci_user" -g "$ci_user" -m 0600 /dev/null "$ak"
-        printf '%s\n' "$ci_line" > "$ak"
-    fi
+    as_ci sh -c 'umask 077; mkdir -p -- "$1" && printf "%s\n" "$2" >> "$1/authorized_keys"' sh "$ssh_dir" "$ci_line" ||
+        die "Could not add the CI key to $ak."
+}
+# as_ci CMD...: run CMD as wti-ci (when this script runs as root; a dry run as another user can
+# only read what that user can read anyway).
+as_ci() {
+    if (( EUID == 0 )) && id -u "$ci_user" >/dev/null 2>&1; then runuser -u "$ci_user" -- "$@"; else "$@"; fi
 }
 
 # --- 2. Subordinate uid/gid range -------------------------------------------------------------
@@ -396,6 +407,7 @@ adoptium_repo_setup() {
         fi
         [[ ! -L /etc/apt/keyrings ]] || die '/etc/apt/keyrings is a symlink; review it by hand.'
         install -d -m 0755 /etc/apt/keyrings
+        root_only /etc/apt/keyrings
         out=$(mktemp)
         gpg --batch --yes --dearmor -o "$out" "$tmp" || { rm -f "$tmp" "$out"; die 'Could not convert the Adoptium key.'; }
         put_file "$adoptium_keyring" 0644 < "$out" || exit 1
