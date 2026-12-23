@@ -69,7 +69,7 @@ observation() {
     fi
 }
 # Exit 75 means "blocked before the worker ran"; the launcher shows that as a blocked turn.
-# Exit 76 (below) means the worker ran but its clock-out was not confirmed.
+# Exit 76 (below) means an admitted turn ended but its clock-out was not confirmed.
 blocked() { observation "$1"; exit 75; }
 # Every host call is bounded, so a hung host blocks the turn instead of hanging it.
 call_host() { timeout -k 1s 3s "$host" "$@" 2>/dev/null; }
