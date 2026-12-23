@@ -1,0 +1,109 @@
+#!/bin/bash
+# SPDX-License-Identifier: EPL-2.0
+# One host-controlled worker turn. This process does not hold a workflow store.
+set +x
+set -euo pipefail
+export PATH=/usr/bin:/bin LC_ALL=C
+
+bad_configuration() { printf "%s\n" "Invalid trusted worker-turn configuration." >&2; exit 2; }
+usage() {
+    printf '%s\n' 'Usage: check-in HOST RUNNER REPORTER|- WORKER RUN TURN REVISION MAX_AGE_SECONDS TURN_SECONDS'
+}
+if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
+if (( $# != 9 )); then usage >&2; exit 2; fi
+host=$1 runner=$2 reporter=$3 worker=$4 run=$5 turn=$6 revision=$7 max_age=$8 turn_seconds=$9
+id='^[a-z0-9][a-z0-9._:-]{0,127}$'
+uuid='^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+[[ "$worker" =~ $id && "$run" =~ $id && "$turn" =~ $uuid && "$revision" =~ ^[a-f0-9]{40}$ \
+    && "$max_age" =~ ^[1-9][0-9]{0,2}$ && "$turn_seconds" =~ ^[1-9][0-9]{0,3}$ ]] || exit 2
+(( max_age <= 300 && turn_seconds <= 7200 )) || exit 2
+
+# Executables are part of a protected host installation, not in a worker's worktree.
+executable() {
+    [[ $1 == /* && -f $1 && ! -L $1 && -O $1 && -x $1 ]] || return 1
+    local mode
+    mode=$(stat -Lc '%a' -- "$1") || return 1
+    (( (8#$mode & 022) == 0 ))
+}
+executable "$host" && executable "$runner" || bad_configuration
+[[ "$reporter" == - ]] || executable "$reporter" || bad_configuration
+
+observation() {
+    local line="Worker $worker turn $turn: $1"
+    printf '%s\n' "$line" >&2
+    if [[ "$reporter" != - ]] && ! printf '%s\n' "$line" |
+            timeout -k 1s 3s "$reporter" "$turn" >/dev/null 2>&1; then
+        printf '%s\n' 'Turn observation was not confirmed; admission did not depend on logging.' >&2
+    fi
+}
+blocked() { observation "$1"; exit 75; }
+call_host() { timeout -k 1s 3s "$host" "$@" 2>/dev/null; }
+
+# Snapshot is read-only. Only the subsequent compare-and-admit may reset lastSeen.
+if ! raw=$(call_host snapshot "$worker" "$run" "$turn" "$revision" | head -c 262145) \
+    || (( ${#raw} > 262144 )); then
+    blocked 'blocked: check-in unavailable'
+fi
+now=$(date +%s)
+if ! snapshot=$(jq -cse \
+    --arg worker "$worker" --arg run "$run" --arg turn "$turn" --arg rev "$revision" --arg id "$id" \
+    --argjson now "$now" --argjson max "$max_age" '
+    def object($ks): type == "object" and keys == ($ks|sort);
+    def key: type == "string" and test($id);
+    def text: type == "string" and length > 0 and utf8bytelength <= 4096;
+    def list: type == "array" and length <= 128;
+    def distinct: length == (unique|length);
+    if length == 1 then .[0] else empty end
+    | select(object(["version","workerId","runId","turnId","revision","checkedAt",
+                     "messages","assignments","waitingOnMe"]))
+    | select(.version == 1 and .workerId == $worker and .runId == $run and .turnId == $turn and .revision == $rev)
+    | select(.checkedAt | type == "number" and . == floor and . <= $now and . >= $now - $max)
+    | select(.messages | list and all(.[]; object(["id","recipientId","body"])
+        and (.id|key) and .recipientId == $worker and (.body|text)) and (map(.id)|distinct))
+    | select(.assignments | list and all(.[]; object(["questId","ownerId","summary","state"])
+        and (.questId|key) and .ownerId == $worker and (.summary|text) and (.state|key))
+        and (map(.questId)|distinct))
+    | (.assignments|map(.questId)) as $assigned
+    | select(.waitingOnMe | list and all(.[]; object(["questId","ownerId","waitingAgentId"])
+        and .ownerId == $worker and (.waitingAgentId|key) and .waitingAgentId != $worker
+        and (.questId as $quest | $assigned | index($quest) != null))
+        and (map([.questId,.waitingAgentId])|distinct))
+    ' <<<"$raw" 2>/dev/null); then
+    blocked 'blocked: check-in stale, incomplete, or out of scope'
+fi
+digest_line=$(printf '%s' "$snapshot" | sha256sum)
+digest=${digest_line%% *}
+
+# The protected host must atomically compare this exact snapshot to current authority and record
+# admission/lastSeen. A transport failure is uncertain, so do not run or silently repeat.
+if ! receipt=$(printf '%s' "$snapshot" |
+        call_host admit "$worker" "$run" "$turn" "$revision" "$digest" | head -c 4097) \
+    || (( ${#receipt} > 4096 )) \
+    || ! jq -se --arg w "$worker" --arg r "$run" --arg t "$turn" --arg rev "$revision" --arg hash "$digest" '
+        length == 1 and (.[0] | type == "object"
+        and keys == ["admitted","revision","runId","snapshotSha256","turnId","workerId"]
+        and .admitted == true and .workerId == $w and .runId == $r and .turnId == $t
+        and .revision == $rev and .snapshotSha256 == $hash)
+    ' <<<"$receipt" >/dev/null 2>&1; then
+    blocked 'blocked: check-in admission unconfirmed'
+fi
+
+# The host-installed launcher is responsible for switching to the separately isolated worker.
+# Do not pass host environment or the host's inherited file descriptors to that launcher.
+rc=0
+(
+    for path in /proc/"$BASHPID"/fd/*; do
+        fd=${path##*/}
+        if [[ "$fd" =~ ^[0-9]+$ ]] && (( fd > 2 )); then exec {fd}<&- || exit 126; fi
+    done
+    exec env -i PATH=/usr/bin:/bin LC_ALL=C timeout -k 1s "$turn_seconds" "$runner"
+) <<<"$snapshot" || rc=$?
+
+# This is a host lifecycle receipt, not a model-advertised status, mail ACK, or report.
+if ! call_host clock-out "$worker" "$run" "$turn" "$revision" "$rc" >/dev/null; then
+    blocked 'blocked: worker ended but clock-out was not confirmed'
+fi
+if (( rc == 0 )); then observation 'admitted; closed'
+else observation "admitted; stopped (exit $rc)"
+fi
+exit "$rc"
