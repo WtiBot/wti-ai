@@ -12,6 +12,11 @@ COPY stand-in /opt/stand-in
 ENTRYPOINT ["/bin/bash", "/opt/stand-in"]
 CMD []
 
+FROM stand-in AS stand-in-midturn
+COPY stand-in-midturn /opt/stand-in-midturn
+ENTRYPOINT ["/bin/bash", "/opt/stand-in-midturn"]
+CMD []
+
 FROM docker.io/library/node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e AS node
 FROM build AS cli
 COPY --from=node /usr/local/bin/node /usr/local/bin/node

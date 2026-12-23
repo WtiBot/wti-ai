@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+# Keep the validation identical without modifying the immediate fixture.
+cmp <(sed '/^printf /,$d' stand-in) <(sed '/^# Split /,$d' stand-in-midturn)
+./test-stand-in
+export WTIBOT_WORKER=synthetic-worker WTIBOT_TURN=11111111-1111-4111-8111-111111111111
+fixture=$(./test-stand-in --fixture)
+tmp=$(mktemp -d)
+trap 'rm -f "$tmp/out" "$tmp/err"; rmdir "$tmp"' EXIT
+reject() {
+    local rc=0
+    timeout 3 bash stand-in-midturn >"$tmp/out" 2>"$tmp/err" || rc=$?
+    [[ $rc == 11 && ! -s $tmp/out && ! -s $tmp/err ]]
+    echo "Passed silent rejection $1"
+}
+reject cross-turn <<<"${fixture/11111111-/22222222-}"
+reject wrong-quest <<<"${fixture/synthetic-add/other}"
+reject malformed <<<"INBOX_CANARY"
+printf '%-262145s' "$fixture" | reject oversized
+
+progress='synthetic-add progress subtotal=39'
+terminal='synthetic-add done result=42'
+SECONDS=0
+timeout 26 bash stand-in-midturn <<<"$fixture" >"$tmp/out" 2>"$tmp/err" &
+pid=$!
+for ((i=0; i<40; i++)); do
+    [[ -s $tmp/out ]] && break
+    sleep 0.05
+done
+cmp -s "$tmp/out" <(printf '%s\n' "$progress")
+sleep 15
+kill -0 "$pid"
+cmp -s "$tmp/out" <(printf '%s\n' "$progress")
+echo "Passed progress only at ${SECONDS}s"
+rc=0
+wait "$pid" || rc=$?
+[[ $rc == 10 && ! -s $tmp/err && $SECONDS -ge 20 ]]
+cmp -s "$tmp/out" <(printf '%s\n' "$progress" "$terminal")
+echo "Passed exact two lines at ${SECONDS}s, exit $rc"

@@ -113,3 +113,26 @@ image entry point only. Expect the fixed line and container exit 10.
   test "$rc" = 10
 )
 ```
+
+## Optional mid-turn observation
+
+Run `bash tools/worker-image/test-stand-in-midturn` locally with Bash, jq and
+GNU timeout. This rechecks the immediate fixture and compares its validation
+with the opt-in variant. The local test observes stdout, without a board.
+
+For a separate disposable image use the build recipe above with both
+`stand-in` and `stand-in-midturn` in the context, target `stand-in-midturn`
+and a distinct tag `localhost/wtibot-worker-stand-in-midturn`. Keep the same
+synthetic input and UUID, no mounts or credentials and networking disabled.
+Do not substitute this target into #11, whose staging host requires one line.
+
+After computing 19 + 20 the fixture emits exactly
+`synthetic-add progress subtotal=39`. It waits 20 seconds, adds 3, emits
+`synthetic-add done result=42` and exits 10. Allow more than 20 seconds
+for the turn. Rejected snapshots exit 11 without either line.
+
+For a separately authorized observation, start the independent Workflow
+reader before the turn. Check the same turn for progress while still active
+at the ordinary 15-second poll, then check completion after exit. The fixture
+only emits stdout. Board evidence requires a separate host-side write path
+and the authorized reader. A local transcript alone cannot establish delivery.

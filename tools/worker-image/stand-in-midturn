@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# One synthetic worker step for the admitted, quest-filtered runner contract.
+set -euo pipefail
+export LC_ALL=C
+[[ $# == 0 && ${WTIBOT_WORKER-} == synthetic-worker &&
+   ${WTIBOT_TURN-} =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || exit 11
+
+# Only EOF before byte 262145 is allowed. A NUL delimiter also rejects.
+if IFS= read -r -d '' -n 262145 snapshot; then exit 11; fi
+# jq diagnostics may quote the input. Neither stream belongs in the turn log.
+if ! jq -se '
+    length == 1 and (.[0] |
+        .version == 1 and .workerId == env.WTIBOT_WORKER and .turnId == env.WTIBOT_TURN
+        and (.runId | type == "string" and length > 0)
+        and (.revision | type == "string" and test("^[0-9a-f]{40}$"))
+        and (.checkedAt | type == "number")
+        and (.messages | type == "array" and all(.[]; .recipientId == env.WTIBOT_WORKER))
+        and .waitingOnMe == []
+        and (.assignments | type == "array" and length == 1
+            and .[0].ownerId == env.WTIBOT_WORKER and .[0].questId == "synthetic-add")
+    )
+' <<<"$snapshot" >/dev/null 2>&1; then exit 11; fi
+# Split 19 + 23 into two real additions around one observation window.
+subtotal=$((19 + 20))
+printf 'synthetic-add progress subtotal=%d\n' "$subtotal"
+sleep 20
+printf 'synthetic-add done result=%d\n' "$((subtotal + 3))"
+exit 10
