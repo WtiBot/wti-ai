@@ -298,6 +298,9 @@ ci_account() {
 ci_key() {
     local home ssh_dir ak cuid p
     home=/home/$ci_user ssh_dir=/home/$ci_user/.ssh ak=/home/$ci_user/.ssh/authorized_keys
+    # /home itself must be a real, root-only folder, so nobody can swap the checked home out.
+    [[ -d /home && ! -L /home ]] || die '/home is missing or a symlink; review it by hand.'
+    root_only /home
     # The key goes only into wti-ci's own home: /home/wti-ci, a real folder owned by wti-ci and
     # writable by nobody else, likewise .ssh and authorized_keys. Anything else (a home of /root
     # or another user's folder, a symlink, a foreign owner) stops before root writes a key there.
@@ -572,8 +575,17 @@ metrics() {
     say 'listening (expect 127.0.0.1 only):'; printf '  %s\n' $listening
     # Every expected port must have a 127.0.0.1 listener, and nothing may listen elsewhere.
     local ports=(9090 9100); (( cadvisor )) && ports+=(8080)
+    # And the listener must belong to the unit just restarted (active, and its process in that unit's
+    # cgroup), not to some other process that happened to hold the port.
+    local unit pid
     for port in "${ports[@]}"; do
-        grep -qx "127.0.0.1:$port" <<< "$listening" || { say "missing: 127.0.0.1:$port"; bad=1; }
+        grep -qx "127.0.0.1:$port" <<< "$listening" || { say "missing: 127.0.0.1:$port"; bad=1; continue; }
+        case $port in 9090) unit=prometheus ;; 9100) unit=prometheus-node-exporter ;; 8080) unit=cadvisor ;; esac
+        systemctl is-active --quiet "$unit" || { say "not active: $unit"; bad=1; continue; }
+        pid=$(ss -ltnpH "( sport = :$port )" | grep -o 'pid=[0-9]*' | head -n 1 | cut -d= -f2)
+        if [[ -z $pid ]] || ! grep -q "/$unit\.service\$" "/proc/$pid/cgroup" 2>/dev/null; then
+            say "127.0.0.1:$port is not served by $unit"; bad=1
+        fi
     done
     if grep -v '^127\.0\.0\.1:' <<< "$listening" | grep -q .; then say 'a metrics port listens beyond 127.0.0.1'; bad=1; fi
     if (( bad )); then
@@ -600,6 +612,12 @@ metrics_down() {
 write_cadvisor_dropin() {
     local bin dir=/etc/systemd/system/cadvisor.service.d
     bin=$(command -v cadvisor) || die 'cadvisor binary not found after install.'
+    # Every folder on the way must be a real, root-only folder, so mkdir can't be redirected.
+    local d
+    for d in /etc /etc/systemd /etc/systemd/system; do
+        [[ -d $d && ! -L $d ]] || die "$d is missing or a symlink; review it by hand."
+        root_only "$d"
+    done
     [[ ! -L $dir ]] || die "$dir is a symlink; review it by hand."
     mkdir -p "$dir"
     printf '[Service]\nExecStart=\nExecStart=%s -listen_ip=127.0.0.1 -port=8080 -docker_only=false\n' "$bin" |
