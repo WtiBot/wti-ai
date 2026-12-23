@@ -1,0 +1,10 @@
+#!/bin/bash
+# Fake curl for the real log-mcp reporter: accepts exactly one report request to the fixture
+# address, records the operation ID and text, and answers like the LifeQuest report endpoint.
+set -euo pipefail
+d=$(dirname "$0")
+[[ "${!#}" == https://127.0.0.1:43111/model/note-report-log ]]
+mapfile -t wire
+[[ "${#wire[@]}" -eq 8 && "${wire[4]}" == 0 && "${#wire[7]}" -lt 160 ]]
+printf '%s\t%s\n' "${wire[5]}" "${wire[7]}" >> "$d/mcp-observed"
+printf '9\n200\n%s\n\nLQ-MCP' "${wire[5]}"

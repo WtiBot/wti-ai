@@ -1,0 +1,13 @@
+#!/bin/bash
+# Fake HOST for the launcher spec: answers `revision` with a fixed 40-hex revision.
+# signal-on-revision: first stop the launcher (TERM), so its signal arrives before check-in starts.
+set -euo pipefail
+d=$(dirname "$0")
+[[ $1 == revision ]] || exit 2
+if [[ -e "$d/signal-on-revision" ]]; then
+    rm -f "$d/signal-on-revision"
+    for _ in {1..50}; do [[ -s "$d/launcher.pid" ]] && break; sleep 0.1; done
+    kill -TERM "$(<"$d/launcher.pid")"
+    sleep 0.3
+fi
+printf '%s\n' "$(printf 'c%.0s' {1..40})"

@@ -1,0 +1,379 @@
+#!/bin/bash
+# SPDX-License-Identifier: EPL-2.0
+#
+# wtibot-launch: start one contained worker as wti-bot and run its turns through the check-in gate.
+#
+#   sudo -u wti-bot /usr/bin/wtibot-launch AGENT QUEST
+#
+# What it does, per turn:
+#   1. Ask HOST for the current authority revision (no revision -> blocked, nothing runs).
+#   2. Run `check-in`, which validates a fresh snapshot, admits the turn, starts RUNNER
+#      (the container) with the snapshot on stdin, and clocks the turn out.
+#   3. Record the result in the registrar file the app reads, then loop or stop.
+#
+# Files it reads or writes (see README "wtibot-launch" for who prepares each one):
+#   /etc/wtibot/workers/AGENT.conf     operator-written settings, root-owned
+#   /var/lib/wtibot/registrar/AGENT.json  live state for the app's worker registrar
+#
+# DRAFT (Dooit, WORKER-STATUS-01 01.8); Sys owns review.
+set +x
+set -euo pipefail
+export PATH=/usr/bin:/bin LC_ALL=C
+umask 077
+
+usage() { printf '%s\n' 'Usage: wtibot-launch AGENT QUEST [--accept-unresolved TURN]'; }
+die() { printf 'wtibot-launch: %s\n' "$1" >&2; exit "${2:-2}"; }
+
+# --- Arguments -------------------------------------------------------------------------------
+if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
+[[ $# == 2 || ( $# == 4 && $3 == --accept-unresolved ) ]] || { usage >&2; exit 2; }
+agent=$1 quest=$2 accept_unresolved=${4:-}
+[[ -z "$accept_unresolved" || "$accept_unresolved" =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]] ||
+    die '--accept-unresolved takes the unresolved turn id shown in the registrar'
+# An agent id names a container and podman mounts, so no colon, and at most 100 characters so the
+# run id built from it (agent + 26 characters) stays within check-in's 128-character limit.
+agent_id='^[a-z0-9][a-z0-9._-]{0,99}$'
+id='^[a-z0-9][a-z0-9._:-]{0,127}$'
+[[ "$agent" =~ $agent_id ]] || die 'agent must be a lowercase id: a-z 0-9 . _ - (no colon), at most 100 characters'
+[[ "$quest" =~ $id ]] || die 'quest must be a short lowercase id'
+
+# --- Who is running this ---------------------------------------------------------------------
+# No environment can relocate or relax this launcher. The test suite runs a copy in which the
+# next two lines are rewritten (a temp root, and its own uid as an extra trusted owner).
+root=''
+trusted_uid=0
+if [[ -z "$root" ]]; then
+    [[ "$(id -un)" == wti-bot ]] || die 'run as: sudo -u wti-bot /usr/bin/wtibot-launch AGENT QUEST'
+fi
+conf="$root/etc/wtibot/workers/$agent.conf"
+state="$root/var/lib/wtibot"
+
+# --- Protected paths -------------------------------------------------------------------------
+# A protected path is owned by root (or, in a test copy, the test uid), is not group/world writable,
+# and every parent directory up to / is the same and not a symlink (sticky dirs like /tmp excepted).
+# So wti-bot can read and run these files but can't replace them or the directories holding them.
+trusted_owner() { [[ $1 == 0 || $1 == "$trusted_uid" ]]; }
+protected_parents() {
+    local dir=$1 owner mode
+    while [[ $dir != / ]]; do
+        dir=$(dirname -- "$dir")
+        [[ ! -L $dir ]] || return 1
+        owner=$(stat -c '%u' -- "$dir") && mode=$(stat -c '%a' -- "$dir") || return 1
+        trusted_owner "$owner" || return 1
+        (( (8#$mode & 022) == 0 || (8#$mode & 01000) != 0 )) || return 1
+    done
+}
+protected_file() {
+    local owner mode
+    [[ $1 == /* && -f $1 && ! -L $1 ]] || return 1
+    owner=$(stat -c '%u' -- "$1") && mode=$(stat -c '%a' -- "$1") || return 1
+    # No group/world write and no setuid/setgid: a helper must run as the calling account, never above it.
+    trusted_owner "$owner" && (( (8#$mode & 06022) == 0 )) && protected_parents "$1"
+}
+protected() { [[ -x $1 ]] && protected_file "$1"; }
+
+# --- Worker settings -------------------------------------------------------------------------
+# The config is operator-owned data: parsed line by line, never sourced, so it can't run code.
+[[ -f "$conf" ]] || die "no worker config at $conf"
+protected_file "$conf" || die "worker config is not a protected file (root-owned, unwritable parents): $conf"
+
+# setting KEY -> the last KEY=value line in the config; a missing key stops the launch.
+setting() {
+    local value
+    value=$(sed -n "s/^$1=//p" -- "$conf" | tail -n 1)
+    [[ -n "$value" ]] || die "worker config lacks $1"
+    printf '%s' "$value"
+}
+checkin=$(setting CHECKIN)              # the gate script
+host=$(setting HOST)                    # adapter to the Engineering assignments and inbox
+runner=$(setting RUNNER)                # container-runner
+reporter=$(setting REPORTER)            # log-mcp reporter for this worker, or "-" for none
+max_age=$(setting MAX_AGE_SECONDS)      # freshest snapshot the gate accepts
+turn_seconds=$(setting TURN_SECONDS)    # hard deadline per turn
+max_turns=$(setting MAX_TURNS)          # this launch stops after this many turns
+[[ "$max_turns" =~ ^[1-9][0-9]{0,2}$ ]] || die 'MAX_TURNS must be 1-999'
+
+# optional_setting KEY DEFAULT -> the last KEY=value line, or DEFAULT when the config has no KEY line.
+# A KEY= line with nothing after it is set (to empty), not unset, and a near-miss spelling (spaces
+# around KEY or its =) is refused rather than read as unset, so a typo can't quietly mean DEFAULT.
+optional_setting() {
+    local exact loose
+    exact=$(grep -c -- "^$1=" "$conf") || [[ $exact == 0 ]] || die "could not read $1 from $conf"
+    loose=$(grep -c -- "^[[:space:]]*$1[[:space:]]*=" "$conf") || [[ $loose == 0 ]] ||
+        die "could not read $1 from $conf"
+    [[ $exact == "$loose" ]] || die "worker config has a malformed $1 line; write it as $1=value"
+    if [[ $exact == 0 ]]; then printf '%s' "$2"; else sed -n "s/^$1=//p" -- "$conf" | tail -n 1; fi
+}
+# Strict boolean, off unless the operator opts in: exactly "true" passes check-in its leading
+# --require-clock-out-receipt flag (as argv[1], one word); "false" or no line passes nothing, as
+# before. Any other value stops the launch here, before any helper runs or any turn is admitted.
+require_receipt=$(optional_setting REQUIRE_CLOCK_OUT_RECEIPT false)
+case $require_receipt in
+    true)  checkin_flags=(--require-clock-out-receipt) ;;
+    false) checkin_flags=() ;;
+    *)     die 'REQUIRE_CLOCK_OUT_RECEIPT must be exactly true or false (no line means false)' ;;
+esac
+
+# Every helper must be a protected install before anything runs, including the `host revision`
+# call below. check-in enforces the same rule again.
+
+for helper in "$checkin" "$host" "$runner"; do
+    protected "$helper" || die "helper is not a protected install: $helper"
+done
+[[ "$reporter" == - ]] || protected "$reporter" || die "helper is not a protected install: $reporter"
+# podman too: the launcher asks it, before every admission, whether this agent still has a container.
+runtime="$root/usr/bin/podman"
+protected "$runtime" || die "podman is not a protected install: $runtime" 69
+# Ask podman in the same context the runner uses: HOME and /run/user/UID derived from the account,
+# never inherited (sudo resets them), exactly as container-runner does.
+uid=$(id -u)
+HOME=$(getent passwd "$uid" | cut -d: -f6)
+XDG_RUNTIME_DIR="$root/run/user/$uid"
+[[ -n "$HOME" && -d "$HOME" && ! -L "$HOME" && $(stat -c %u -- "$HOME") == "$uid" ]] &&
+    (( (8#$(stat -c %a -- "$HOME") & 022) == 0 )) ||
+    die "$(id -un)'s home folder is missing or not its own, so rootless podman can't run" 69
+[[ -d "$XDG_RUNTIME_DIR" && ! -L "$XDG_RUNTIME_DIR" && $(stat -c '%u %a' -- "$XDG_RUNTIME_DIR") == "$uid 700" ]] ||
+    die "$XDG_RUNTIME_DIR is missing or unsafe (enable linger: loginctl enable-linger $(id -un)); rootless podman can't run" 69
+export HOME XDG_RUNTIME_DIR
+
+# --- One launch per agent --------------------------------------------------------------------
+# Hold an exclusive lock for the whole launch, so two launches of the same agent can't run turns
+# side by side or overwrite each other's registrar record.
+# The lock is a root-owned file the operator made for this agent in the root-owned locks folder, so
+# wti-bot can't replace it with a link or swap the folder; it is opened read-only (flock works on a
+# read descriptor), so opening it can never truncate or follow anything onto the registrar record.
+lockfile="$state/locks/$agent.launch.lock"
+protected_file "$lockfile" ||
+    die "agent lock $lockfile must be a root-owned file in root-owned folders; see README \"Prepare a worker\"" 64
+exec {lock}<"$lockfile"
+flock -n "$lock" || die "agent $agent is already running; see $state/registrar/$agent.json" 73
+# The registrar and runs folders are the operator's (never created here): real folders owned by this
+# account and writable by nobody else, inside root-owned parents, so neither can be a link.
+state_dir() {
+    [[ -d $1 && ! -L $1 && $(stat -c %u -- "$1") == "$(id -u)" ]] &&
+        (( (8#$(stat -c %a -- "$1") & 022) == 0 )) && protected_parents "$1"
+}
+for dir in "$state/registrar" "$state/runs"; do
+    state_dir "$dir" || die "state folder $dir is missing or unsafe; see README \"Install\"" 64
+done
+
+# --- Run identity and quest binding ----------------------------------------------------------
+# The run ID is unique per launch (time plus random suffix). The requested quest is written to a
+# binding file keyed by run ID; container-runner reads it and refuses any turn whose admitted
+# snapshot doesn't assign this quest, then hands the worker only this quest.
+run="$agent-$(date -u +%Y%m%dt%H%M%Sz)-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+# noclobber: the binding is created fresh (O_EXCL), never written through an existing file or link.
+( set -C; printf '%s\n' "$quest" >"$state/runs/$run.quest" ) 2>/dev/null ||
+    die "could not create the quest binding for run $run" 64
+chmod 644 -- "$state/runs/$run.quest"
+
+# --- Registrar record ------------------------------------------------------------------------
+registrar="$state/registrar/$agent.json"
+started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# If the last launch left a turn whose outcome the host may not know (still checking-in, interrupted,
+# admission or clock-out unconfirmed, or a container not confirmed stopped), carry it forward as "unresolved" so the next record doesn't erase the
+# turn the host has to reconcile. A record that was resolved carries nothing new, and one already
+# carried stays carried: clearing it is the host's job once it has reconciled that turn.
+# A record that exists but can't be read as one JSON object (truncated, malformed, a symlink, not a
+# file) may have been the only evidence of an admitted turn, so it fails closed: nothing is launched
+# or overwritten until the operator has reconciled with the host and moved the record aside.
+unresolved=null
+if [[ -e "$registrar" || -L "$registrar" ]]; then
+    bad_record() {
+        die "registrar record $registrar is unreadable ($1); reconcile this agent's last turn with the host, then move the record aside and rerun" 79
+    }
+    [[ -f "$registrar" && ! -L "$registrar" && -r "$registrar" ]] || bad_record 'not a readable regular file'
+    unresolved=$(jq -ce --arg agent "$agent" '
+        def str: type == "string";
+        def turnrec: type == "object" and (.turn | str) and .turn != "" and (.runId | str)
+                     and (.state | str) and (.detail // "" | str);
+        if type != "object" then error("not an object")
+        # Every field record() writes must be there with its type, for this agent, or the record is
+        # not one this launcher finished writing.
+        elif .version != 1 or .agent != $agent or ((.runId | str) and .runId != "" | not)
+             or ((.quest | str) and .quest != "" | not) or (.pid | type) != "number"
+             or ((.startedAt | str) and (.updatedAt | str) | not) or (has("unresolved") | not)
+             or (.unresolved != null and (.unresolved | turnrec | not))
+        then error("incomplete record")
+        # Only a complete record this launcher wrote is trusted: a known state, a string turn, and a
+        # turn for any record that was checking in. Anything else may hide an admitted turn.
+        elif (.state | type) != "string"
+             or ([.state] | inside(["starting", "checking-in", "working", "done", "blocked", "stopped"]) | not)
+        then error("unknown state")
+        elif (.turn | type) != "string" or (.detail | type) != "string" then error("bad turn or detail")
+        elif .state == "checking-in" and .turn == "" then error("checking-in without a turn")
+        # Structured state only: a record left checking-in is an admission whose outcome is unknown;
+        # every other uncertain end was written with its own unresolved entry. Free text (a quest
+        # name, a detail) never decides it.
+        elif .state == "checking-in" and .turn != ""
+        then {runId, turn, state, detail, updatedAt}
+        else (.unresolved // null)
+             | if . == null or (type == "object" and (.turn | type) == "string" and .turn != "") then .
+               else error("bad unresolved") end
+        end' -- "$registrar" 2>/dev/null) && rc=0 || rc=$?
+    # -e exits 1 when the result is null (nothing unresolved); any other failure means unreadable.
+    if (( rc == 1 )) && [[ $unresolved == null ]]; then :
+    elif (( rc != 0 )) || [[ -z "$unresolved" ]]; then bad_record 'malformed or truncated'
+    fi
+    [[ $(jq -s 'length' -- "$registrar" 2>/dev/null) == 1 ]] || bad_record 'not exactly one JSON value'
+fi
+# An unresolved turn blocks every new turn for this agent: the host may already have admitted it,
+# and a second admission would leave two turns to reconcile. Only the operator, after reconciling
+# that exact turn with the host, clears it by passing its id with --accept-unresolved.
+if [[ "$unresolved" != null ]]; then
+    pending=$(jq -r '.turn' <<< "$unresolved")
+    # The flag alone isn't enough, since anything running as wti-bot could pass it: root must also
+    # have written that exact turn id into the agent's approval file in the root-owned locks folder
+    # (echo TURN | sudo tee /var/lib/wtibot/locks/AGENT.accept). A stale file names an old turn and
+    # matches nothing new.
+    approval="$state/locks/$agent.accept"
+    if [[ -n "$accept_unresolved" && "$accept_unresolved" == "$pending" ]] && protected_file "$approval" &&
+            [[ "$(head -n 1 -- "$approval")" == "$pending" ]]; then
+        printf 'wtibot-launch: unresolved turn %s accepted as reconciled by the operator\n' "$pending" >&2
+        unresolved=null
+    else
+        die "turn $pending is unresolved ($(jq -r '.detail' <<< "$unresolved")); reconcile it with the host, write the turn id as root to $approval, then rerun with --accept-unresolved $pending" 79
+    fi
+fi
+
+# record STATE [TURN] [DETAIL] -> replace this agent's registrar file atomically (write, then rename).
+# States: starting, checking-in, working, done, blocked, stopped.
+record() {
+    local tmp
+    tmp=$(mktemp -- "$registrar.XXXXXX")
+    jq -n --arg agent "$agent" --arg quest "$quest" --arg run "$run" --arg state "$1" \
+        --arg turn "${2:-}" --arg detail "${3:-}" --argjson pid "$$" \
+        --arg started "$started" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --argjson unresolved "$unresolved" \
+        '{version:1, agent:$agent, quest:$quest, runId:$run, pid:$pid, state:$state,
+          turn:$turn, detail:$detail, startedAt:$started, updatedAt:$at, unresolved:$unresolved}' >"$tmp"
+    chmod 644 -- "$tmp"   # the app's registrar view reads it; it holds no secrets
+    mv -f -- "$tmp" "$registrar"
+}
+# Stopping the launcher (TERM/INT/HUP) forwards the signal to the running check-in, which stops the
+# worker's container and still clocks the turn out. The launcher waits for that, records both the
+# interruption and the turn's result, then exits and releases the lock.
+interrupted=0 signals=0 child=
+interrupt() {
+    interrupted=1 signals=$((signals + 1))
+    [[ -z "$child" ]] || kill -TERM "$child" 2>/dev/null || true
+}
+trap interrupt TERM INT HUP
+# wait_child: collect check-in's final status. A trapped signal makes `wait` return early, so ask
+# again until a wait finishes with no new signal; 127 on a repeat means the status was already taken.
+wait_child() {
+    local before r
+    rc=
+    while :; do
+        before=$signals r=0
+        wait "$child" || r=$?
+        if (( signals == before )); then rc=$r; return; fi
+        if (( r == 127 )) && [[ -n "$rc" ]]; then return; fi
+        rc=$r
+    done
+}
+record starting
+
+# --- Turn loop -------------------------------------------------------------------------------
+# Exit codes, and who produced them:
+#   worker (passed through by container-runner):
+#      0 = turn closed, more work     10 = quest done or handed off     11 = worker is blocked
+#   container-runner:
+#     64 = bad snapshot or unsafe setup   65 = snapshot did not assign the requested quest
+#     69 = no rootless podman             70 = the worker failed (container exited otherwise)
+#     73 = an earlier container for this worker is still running
+#     74 = cancelled, but the container could not be confirmed stopped
+#   check-in:
+#     75 = refused before anything ran (stale, missing or unconfirmed)
+#     76 = the turn was admitted and ended, but its clock-out was not confirmed
+#     77 = admission is uncertain: the host may have admitted the turn (no reply or a bad receipt)
+#     78 = clock-out unconfirmed and the container could not be confirmed stopped (76 + 74)
+#    124 = the turn hit TURN_SECONDS
+for (( n = 1; n <= max_turns; n++ )); do
+    (( interrupted == 0 )) || break
+    # The host names the current authoritative revision; the gate checks the snapshot against it.
+    if ! revision=$(timeout -k 1s 5s "$host" revision "$agent" "$run" 2>/dev/null) \
+        || ! [[ "$revision" =~ ^[a-f0-9]{40}$ ]]; then
+        record blocked "" 'check-in source unavailable (no revision)'
+        die 'check-in source unavailable; nothing was run' 75
+    fi
+    # A container still running for this agent would make the runner refuse (73) only after the host
+    # admitted the turn. Check before admission instead, so no turn is admitted while one is live.
+    # Same scrubbed environment as the runner's podman (env -i), so no inherited CONTAINER_HOST or
+    # connection setting can point this check at a different engine.
+    if ! live=$(env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+            timeout -k 1s 10s "$runtime" ps -q --filter "name=^wtibot-${agent//./\\.}-[0-9a-f]{8}\$" 2>/dev/null); then
+        record blocked "" 'could not ask podman whether a container is still running'
+        die 'could not ask podman whether a container is still running; nothing was run' 69
+    fi
+    # A runner that holds this worker's root-owned lock is mid-turn (perhaps not yet visible to
+    # podman ps): refuse too. The probe releases the lock before check-in, since the runner of this
+    # turn takes it after admission. The remaining gap needs a direct runner start by wti-bot itself,
+    # which James decided to trust for now (README "Account boundary").
+    # The runner refuses (64) without its protected lock, so a missing or unsafe one refuses here,
+    # before admission, rather than after the host has admitted a turn that can't run.
+    runner_lockfile="$state/locks/$agent.runner.lock"
+    if ! protected_file "$runner_lockfile"; then
+        record blocked "" "runner lock $runner_lockfile is missing or unsafe; nothing was admitted"
+        die "runner lock $runner_lockfile is missing or unsafe (README \"Prepare a worker\"); nothing was admitted" 64
+    fi
+    # Probed through a read-only descriptor, as the runner holds it: wti-bot can't write the file.
+    if [[ -z "$live" ]] && ! ( exec {probe}<"$runner_lockfile" && flock -n "$probe" ) 2>/dev/null; then
+        live='runner lock held'
+    fi
+    if [[ -n "$live" ]]; then
+        record blocked "" 'an earlier container for this agent is still running; nothing was admitted'
+        die "an earlier container for agent $agent is still running; nothing was admitted" 73
+    fi
+    # A stop that arrived during the checks above ends the launch here, before check-in starts; one
+    # landing after this point is forwarded to check-in below.
+    (( interrupted == 0 )) || break
+    turn=$(cat /proc/sys/kernel/random/uuid)
+    record checking-in "$turn"
+
+    # check-in doesn't get the lock descriptor, so nothing it leaves behind can hold the agent lock.
+    # The opt-in flag, when set, must be check-in's argv[1]; the array expands to it or to nothing.
+    "$checkin" ${checkin_flags[@]+"${checkin_flags[@]}"} "$host" "$runner" "$reporter" "$agent" \
+        "$run" "$turn" "$revision" "$max_age" "$turn_seconds" {lock}>&- &
+    child=$!
+    (( interrupted == 0 )) || kill -TERM "$child" 2>/dev/null || true
+    wait_child
+    child=
+
+    case $rc in
+        0)   result="turn $n closed" ;;
+        10)  result='quest done or handed off' ;;
+        11)  result='worker reported blocked' ;;
+        64)  result='runner refused: bad snapshot or unsafe setup' ;;
+        65)  result="snapshot does not assign quest $quest" ;;
+        69)  result='runner refused: rootless podman unavailable' ;;
+        70)  result='worker failed' ;;
+        73)  result='an earlier container for this agent is still running' ;;
+        74)  result='cancelled; container could not be confirmed stopped (may still be running)' ;;
+        75)  result='check-in refused: stale, missing or unconfirmed' ;;
+        76)  result='admitted turn ended; clock-out unconfirmed' ;;
+        77)  result='admission unconfirmed; the host may have admitted this turn' ;;
+        78)  result='clock-out unconfirmed and container could not be confirmed stopped' ;;
+        124) result='turn hit TURN_SECONDS' ;;
+        *)   result="turn exited $rc" ;;
+    esac
+    # A turn whose admission, clock-out or container stop is uncertain (or that was interrupted) is
+    # recorded as unresolved right away, so the next launch refuses (79) until it is reconciled. Only
+    # check-in's known outcomes confirm the turn was closed; any other code (check-in killed, 137, or
+    # crashed) leaves an admitted turn possibly open, so it is unresolved too.
+    if (( interrupted )) || ! [[ $rc =~ ^(0|10|11|64|65|69|70|75|124)$ ]]; then
+        detail=$result; (( interrupted == 0 )) || detail="launcher interrupted; $result"
+        unresolved=$(jq -cn --arg r "$run" --arg t "$turn" --arg d "$detail" \
+            --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{runId:$r, turn:$t, state:"blocked", detail:$d, updatedAt:$at}')
+    fi
+    if (( interrupted )); then record stopped "$turn" "launcher interrupted; $result"; exit 130; fi
+    case $rc in
+        0)        record working "$turn" "$result" ;;
+        10)       record done "$turn" "$result"; exit 0 ;;
+        11)       record blocked "$turn" "$result"; exit 0 ;;
+        65|74|75|76|77|78) record blocked "$turn" "$result"; exit "$rc" ;;
+        *)        record stopped "$turn" "$result"; exit "$rc" ;;
+    esac
+done
+if (( interrupted )); then record stopped "" 'launcher interrupted'; exit 130; fi
+record stopped "" "reached MAX_TURNS=$max_turns"

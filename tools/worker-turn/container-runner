@@ -1,0 +1,216 @@
+#!/bin/bash
+# SPDX-License-Identifier: EPL-2.0
+# RUNNER for check-in: start the worker's container for one admitted turn.
+# The gate invokes this with no arguments, an empty environment and the validated snapshot on stdin.
+# It reads the worker id from the snapshot, looks up that worker's root-owned config for the image,
+# and starts one container with only that worker's credentials (read-only) and workspace mounted.
+# Exit codes it returns (and only these, so the launcher can tell who stopped the turn):
+#   0, 10, 11 = the worker's own result (turn closed / quest done or handed off / blocked)
+#   64 = bad snapshot or missing/unsafe setup   65 = snapshot doesn't assign the run's quest
+#   69 = no rootless podman                     70 = the worker failed (any other container exit)
+#   73 = a container for this worker is still running   143 = cancelled; container confirmed gone
+#   74 = cancelled, but the container could not be confirmed gone
+# DRAFT (Dooit, WORKER-STATUS-01 01.8); Sys owns review. See README "wtibot-launch".
+set +x
+set -euo pipefail
+export PATH=/usr/bin:/bin LC_ALL=C
+
+# No environment can relocate or relax this runner. The test suite runs a copy in which the next
+# two lines are rewritten (a temp root for /etc, /var/lib and /usr/bin/podman, and its own uid as an
+# extra trusted owner), the same way it tests wtibot-launch.
+root=''
+trusted_uid=0
+trusted_owner() { [[ $1 == 0 || $1 == "$trusted_uid" ]]; }
+
+snapshot=$(head -c 262145)
+(( ${#snapshot} <= 262144 )) || exit 64
+worker=$(jq -er '.workerId' <<<"$snapshot") || exit 64
+turn=$(jq -er '.turnId' <<<"$snapshot") || exit 64
+run=$(jq -er '.runId' <<<"$snapshot") || exit 64
+# No colon in a worker id: it becomes a container name and part of colon-separated -v arguments.
+worker_id='^[a-z0-9][a-z0-9._-]{0,99}$'
+id='^[a-z0-9][a-z0-9._:-]{0,127}$'
+# The turn must be a canonical UUID (as check-in requires), so the container name's 8-hex prefix
+# always matches the leftover-container filter below.
+uuid='^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+[[ "$worker" =~ $worker_id && "$run" =~ $id && "$turn" =~ $uuid ]] || exit 64
+
+# Quest binding: wtibot-launch wrote the requested quest for this run. Refuse the turn (65) unless
+# the admitted snapshot assigns that quest, and hand the worker only that quest and its waits.
+binding="$root/var/lib/wtibot/runs/$run.quest"
+[[ -f "$binding" && ! -L "$binding" ]] || exit 64
+quest=$(head -n 1 -- "$binding")
+[[ "$quest" =~ $id ]] || exit 64
+snapshot=$(jq -ce --arg q "$quest" '
+    select(any(.assignments[]; .questId == $q))
+    | .assignments |= map(select(.questId == $q))
+    | .waitingOnMe |= map(select(.questId == $q))' <<<"$snapshot") || exit 65
+
+# The config must be a protected file by the same rule wtibot-launch applies (the runner can be
+# invoked without the launcher, so it checks again): root-owned, not group/world writable, not a
+# symlink, and every parent up to / root-owned, not a symlink and not writable (sticky dirs allowed).
+protected_parents() {
+    local dir=$1 owner mode
+    while [[ $dir != / ]]; do
+        dir=$(dirname -- "$dir")
+        [[ ! -L $dir ]] || return 1
+        owner=$(stat -c '%u' -- "$dir") && mode=$(stat -c '%a' -- "$dir") || return 1
+        trusted_owner "$owner" && (( (8#$mode & 022) == 0 || (8#$mode & 01000) != 0 )) || return 1
+    done
+}
+protected_file() {
+    local owner mode
+    [[ $1 == /* && -f $1 && ! -L $1 ]] || return 1
+    owner=$(stat -c '%u' -- "$1") && mode=$(stat -c '%a' -- "$1") || return 1
+    # No group/world write and no setuid/setgid: podman must run as wti-bot itself, never above it.
+    trusted_owner "$owner" && (( (8#$mode & 06022) == 0 )) && protected_parents "$1"
+}
+# private_dir DIR: a real directory (not a symlink) owned by this account (wti-bot), mode 0700,
+# whose parents are all root-owned and unwritable, so the account can't swap it for a link to
+# another worker's directory.
+private_dir() {
+    local owner mode
+    [[ $1 == /* && -d $1 && ! -L $1 ]] || return 1
+    owner=$(stat -c '%u' -- "$1") && mode=$(stat -c '%a' -- "$1") || return 1
+    [[ $owner == "$(id -u)" && $mode == 700 ]] && protected_parents "$1"
+}
+conf="$root/etc/wtibot/workers/$worker.conf"
+protected_file "$conf" || exit 64
+setting() { sed -n "s/^$1=//p" -- "$conf" | tail -n 1; }
+# IMAGE must be pinned by digest, so the code that runs can't change behind a moving tag.
+image=$(setting IMAGE)
+[[ "$image" =~ ^[a-z0-9./_:-]+@sha256:[0-9a-f]{64}$ ]] || exit 64
+# NETWORK must be "none" (or omitted, which means none). A named podman network can't be trusted
+# here: rootless networks live in wti-bot's own namespace, so the launch account could create or
+# swap a same-named network without the egress allowlist. Network access for workers needs an
+# egress control that root owns (see README "Network"), and is refused until that exists.
+network=$(setting NETWORK)
+[[ -n "$network" ]] || network=none
+[[ "$network" == none ]] || exit 64
+
+# Both directories are prepared by the operator (James) once per worker, before the first launch,
+# as described in README "Prepare a worker". This script never creates or fills them.
+#   creds: wti-bot 0700, inside root-owned 0755 /var/lib/wtibot/creds. Only this worker's least-privilege secrets: its Engineering-only log-mcp
+#          reporter seat and, if the quest needs it, a repo-scoped token. Never a general-purpose
+#          GitHub credential.
+#   work:  wti-bot 0700, inside root-owned 0755 /var/lib/wtibot/work. The worker's own checkout/worktree for its quest.
+creds="$root/var/lib/wtibot/creds/$worker"
+work="$root/var/lib/wtibot/work/$worker"
+private_dir "$creds" && private_dir "$work" || exit 64
+
+# Rootless podman runs as wti-bot itself; docker group membership would be root-equivalent.
+# It is the program that enforces the container's isolation, so it must be a protected install like
+# every other helper: root-owned, not group/world writable, not a link, in root-owned folders.
+runtime="$root/usr/bin/podman"
+[[ -x "$runtime" ]] || exit 69
+protected_file "$runtime" || exit 64
+# The runner starts with a scrubbed environment (env -i), so rootless podman's HOME and runtime
+# folder are derived from the account itself, never inherited: the home from the password database
+# (a real folder this account owns) and /run/user/UID (a real 0700 folder this account owns, which
+# exists while the account lingers or is logged in). Without them podman is unavailable (69).
+uid=$(id -u)
+HOME=$(getent passwd "$uid" | cut -d: -f6)
+XDG_RUNTIME_DIR="$root/run/user/$uid"
+[[ -n "$HOME" && -d "$HOME" && ! -L "$HOME" && $(stat -c %u -- "$HOME") == "$uid" ]] &&
+    (( (8#$(stat -c %a -- "$HOME") & 022) == 0 )) || exit 69
+[[ -d "$XDG_RUNTIME_DIR" && ! -L "$XDG_RUNTIME_DIR" && $(stat -c '%u %a' -- "$XDG_RUNTIME_DIR") == "$uid 700" ]] || exit 69
+export HOME XDG_RUNTIME_DIR
+
+# One container per worker at a time. Hold a per-worker lock from this check until the container
+# has ended, so two runner invocations (with or without the launcher) can't both pass the check and
+# start containers sharing the read-write workspace. A container left over from an earlier turn
+# also refuses (73).
+# The lock is a root-owned file the operator made in the root-owned locks folder (README "Prepare a
+# worker"), opened read-only, so wti-bot can't swap it for a link or a second lock file.
+runner_lockfile="$root/var/lib/wtibot/locks/$worker.runner.lock"
+protected_file "$runner_lockfile" || exit 64
+exec {runner_lock}<"$runner_lockfile" || exit 64
+flock -n "$runner_lock" || exit 73
+name="wtibot-$worker-${turn:0:8}"
+
+# podman runs as a child we wait on, not via exec. Killing the podman client does not stop the
+# container, so on TERM (deadline or cancellation from the gate) stop the container by name, then
+# confirm it is gone before exiting. Every podman call is bounded; the worst case is about 31s,
+# inside check-in's `timeout -k 45s` window.
+#   143 = the container was stopped and is confirmed gone
+#    74 = the container could not be confirmed gone (a later launch then refuses with 73)
+client= cancelled=0
+# pm SECONDS ARGS...: one podman cleanup call, bounded so a hung client can't stall cancellation.
+pm() { local t=$1; shift; timeout -k 1s "$t" "$runtime" "$@" >/dev/null 2>&1; }
+gone() {
+    local r=0
+    pm 2s container exists -- "$name" || r=$?
+    (( r == 1 ))   # 1 = no such container; 0 = still there; anything else (incl. timeout) = can't tell
+}
+stop_container() {
+    local i
+    # TERM, then KILL after 5s; if that fails (or the container isn't created yet), kill it outright.
+    pm 8s stop -t 5 -- "$name" || pm 3s kill -- "$name" || true
+    # Stop the client too, so a container that was still being created isn't started after this.
+    # The client gets 3s to exit after TERM, then KILL; this never waits on it unbounded.
+    if [[ -n "$client" ]]; then
+        kill -TERM "$client" 2>/dev/null || true
+        for (( i = 0; i < 6 && $(kill -0 "$client" 2>/dev/null && echo 1 || echo 0); i++ )); do sleep 0.5; done
+        kill -KILL "$client" 2>/dev/null || true
+        wait "$client" 2>/dev/null || true
+    fi
+    # `run --rm` removes the container when it ends; confirm, and force-remove if it lingers.
+    for (( i = 0; i < 3; i++ )); do
+        gone && return 0
+        pm 2s rm -f -t 0 -- "$name" || true
+        sleep 1
+    done
+    gone
+}
+cancel() {
+    cancelled=1
+    [[ -n "$client" ]] || return 0   # nothing started yet; handled right before/after the start below
+    if stop_container; then exit 143; fi
+    printf 'container-runner: could not confirm container %s stopped\n' "$name" >&2
+    exit 74
+}
+# Cancellation is honoured from here on. A signal before the container starts means it is never
+# started (143: nothing is running); one that lands while the client is being started is handled
+# right after the start, once the client's pid is known.
+trap cancel TERM INT HUP
+running=$("$runtime" ps -q --filter "name=^wtibot-${worker//./\\.}-[0-9a-f]{8}\$") || exit 69
+[[ -z "$running" ]] || exit 73
+(( cancelled == 0 )) || exit 143   # stopped before anything was started
+
+# Only the worker's credentials (read-only) and workspace (read-write) enter the container.
+# The worker's own output (the model transcript and its tools) never reaches check-in or the
+# launcher's logs: it goes to one new per-turn file next to the run's quest binding, created
+# exclusively (noclobber: an existing file or link refuses).
+# Owner-only, whatever umask the caller had. Bounded while the turn runs: the first 4 MiB are kept and
+# the rest is read and dropped (the worker isn't stopped for being verbose).
+turnlog="$root/var/lib/wtibot/runs/$run.$turn.log"
+( umask 077; set -C; : > "$turnlog" ) 2>/dev/null || exit 64
+bounded_log() { { head -c 4194304; cat > /dev/null; } >> "$turnlog"; }
+rc=0
+"$runtime" run --rm -i \
+    --name "$name" \
+    --userns=keep-id --user "$uid:$(id -g)" --cap-drop=ALL --security-opt=no-new-privileges \
+    --network="$network" --pull=never \
+    --pids-limit=512 --memory=4g --cpus=2 \
+    --read-only --tmpfs /tmp:rw,size=512m \
+    -v "$creds:/run/wtibot/creds:ro" \
+    -v "$work:/work:rw" -w /work \
+    -e WTIBOT_WORKER="$worker" -e WTIBOT_TURN="$turn" \
+    "$image" <<<"$snapshot" > >(bounded_log) 2>&1 &
+client=$!
+(( cancelled == 0 )) || cancel   # a signal arrived before the client's pid was known
+wait "$client" || rc=$?
+client=
+wait 2>/dev/null || true   # let the log writer finish once the client's output has closed
+# The client can exit (or fail) while its container keeps running, so confirm the container is gone
+# before reporting any result; if it isn't, stop it, and if that can't be confirmed, report 74.
+if ! gone; then
+    printf 'container-runner: container %s still there after its client exited %s; stopping it\n' "$name" "$rc" >&2
+    stop_container || { printf 'container-runner: could not confirm container %s stopped\n' "$name" >&2; exit 74; }
+fi
+# The worker's own results pass through; anything else is reported as "worker failed" (70), so a
+# worker can never return a code the launcher reads as a gate or runner refusal.
+case $rc in
+    0|10|11) exit "$rc" ;;
+    *) printf 'container-runner: worker container exited %s\n' "$rc" >&2; exit 70 ;;
+esac
