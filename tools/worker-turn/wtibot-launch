@@ -64,14 +64,51 @@ max_age=$(setting MAX_AGE_SECONDS)      # freshest snapshot the gate accepts
 turn_seconds=$(setting TURN_SECONDS)    # hard deadline per turn
 max_turns=$(setting MAX_TURNS)          # this launch stops after this many turns
 [[ "$max_turns" =~ ^[1-9][0-9]{0,2}$ ]] || die 'MAX_TURNS must be 1-999'
-[[ -x "$checkin" && -x "$host" ]] || die 'CHECKIN and HOST must be executables'
-# check-in itself re-checks HOST, RUNNER and REPORTER ownership and modes before using them.
+
+# Every helper must be a protected install before anything runs, including the `host revision`
+# call below: absolute, not a symlink, owned by root, not group/world writable, inside parent
+# directories that are root-owned and not writable (sticky dirs like /tmp excepted). The same rule
+# is enforced again by check-in. WTI_WORKER_TURN_TRUSTED_UID is a test-only extra trusted owner.
+trusted_uid=${WTI_WORKER_TURN_TRUSTED_UID:-0}
+[[ "$trusted_uid" =~ ^[0-9]+$ ]] || die 'bad WTI_WORKER_TURN_TRUSTED_UID'
+trusted_owner() { [[ $1 == 0 || $1 == "$trusted_uid" ]]; }
+protected() {
+    local path=$1 owner mode
+    [[ $path == /* && -f $path && ! -L $path && -x $path ]] || return 1
+    while :; do
+        owner=$(stat -c '%u' -- "$path") && mode=$(stat -c '%a' -- "$path") || return 1
+        trusted_owner "$owner" || return 1
+        if [[ -d $path ]]; then (( (8#$mode & 022) == 0 || (8#$mode & 01000) != 0 )) || return 1
+        else (( (8#$mode & 022) == 0 )) || return 1
+        fi
+        [[ $path == / ]] && return 0
+        path=$(dirname -- "$path")
+        [[ ! -L $path ]] || return 1
+    done
+}
+for helper in "$checkin" "$host" "$runner"; do
+    protected "$helper" || die "helper is not a protected install: $helper"
+done
+[[ "$reporter" == - ]] || protected "$reporter" || die "helper is not a protected install: $reporter"
+
+# --- One launch per agent --------------------------------------------------------------------
+# Hold an exclusive lock for the whole launch, so two launches of the same agent can't run turns
+# side by side or overwrite each other's registrar record.
+mkdir -p -- "$state/registrar" "$state/runs"
+exec {lock}>"$state/registrar/$agent.lock"
+flock -n "$lock" || die "agent $agent is already running; see $state/registrar/$agent.json" 73
+
+# --- Run identity and quest binding ----------------------------------------------------------
+# The run ID is unique per launch (time plus random suffix). The requested quest is written to a
+# binding file keyed by run ID; container-runner reads it and refuses any turn whose admitted
+# snapshot doesn't assign this quest, then hands the worker only this quest.
+run="$agent-$(date -u +%Y%m%dt%H%M%Sz)-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+printf '%s\n' "$quest" >"$state/runs/$run.quest"
+chmod 644 -- "$state/runs/$run.quest"
 
 # --- Registrar record ------------------------------------------------------------------------
-run="$agent-$quest-$(date -u +%Y%m%dT%H%M%SZ)"
 registrar="$state/registrar/$agent.json"
 started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-mkdir -p -- "$state/registrar"
 
 # record STATE [TURN] [DETAIL] -> replace this agent's registrar file atomically (write, then rename).
 # States: starting, checking-in, working, done, blocked, stopped.
@@ -93,6 +130,7 @@ record starting
 # Exit codes from check-in (75) and from the worker's container entry point (others):
 #    0 = turn closed, more work     10 = quest done or handed off
 #   11 = worker is blocked          75 = check-in refused (stale, missing or unconfirmed)
+#   65 = the admitted snapshot did not assign the requested quest (container-runner)
 for (( n = 1; n <= max_turns; n++ )); do
     # The host names the current authoritative revision; the gate checks the snapshot against it.
     if ! revision=$(timeout -k 1s 5s "$host" revision "$agent" "$run" 2>/dev/null) \
@@ -111,6 +149,7 @@ for (( n = 1; n <= max_turns; n++ )); do
         0)  record working "$turn" "turn $n closed" ;;
         10) record done "$turn" 'quest done or handed off'; exit 0 ;;
         11) record blocked "$turn" 'worker reported blocked'; exit 0 ;;
+        65) record blocked "$turn" "snapshot does not assign quest $quest"; exit 65 ;;
         75) record blocked "$turn" 'check-in refused: stale, missing or unconfirmed'; exit 75 ;;
         *)  record stopped "$turn" "turn exited $rc"; exit "$rc" ;;
     esac

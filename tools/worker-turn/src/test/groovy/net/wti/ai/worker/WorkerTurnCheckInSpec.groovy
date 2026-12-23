@@ -33,6 +33,7 @@ class WorkerTurnCheckInSpec extends Specification {
     static final String TURN_A = '41000000-0000-4000-8000-000000000001'
     static final String TURN_B = '41000000-0000-4000-8000-000000000002'
     static final String TURN_BLOCK = '41000000-0000-4000-8000-000000000003'
+    static final String TEST_UID = ['id', '-u'].execute().text.trim()
 
     /** Installs the three fakes the gate needs, plus a file the gate must not let the runner inherit. */
     def setup() {
@@ -92,6 +93,28 @@ class WorkerTurnCheckInSpec extends Specification {
         where:
         fault << ['stale', 'future', 'missing', 'wrong revision', 'other worker row',
                   'foreign inbox', 'revoked wait', 'rejected compare']
+    }
+
+    def 'a helper the gate account could replace (#how) is refused before anything runs'() {
+        given:
+        snapshot(TURN_A, REV_A, 'quest-new', 'message')
+        switch (how) {
+            case 'group-writable file': file('host').setWritable(true, false); break
+            case 'symlink': Files.move(file('host').toPath(), file('host-real').toPath())
+                            Files.createSymbolicLink(file('host').toPath(), file('host-real').toPath()); break
+        }
+
+        when:
+        def result = launch(TURN_A, REV_A)
+
+        then:
+        result.code == 2
+        result.output.contains('Invalid trusted worker-turn configuration')
+        !file('admitted').exists()
+        !file('delivered').exists()
+
+        where:
+        how << ['group-writable file', 'symlink']
     }
 
     def 'deadline and missing clock-out remain observable even if the worker emits no report'() {
@@ -176,6 +199,8 @@ class WorkerTurnCheckInSpec extends Specification {
                        WORKER, RUN, turn, revision, '30', limit]
         def start = new ProcessBuilder(command).redirectErrorStream(true)
         start.environment().put('HOST_FIXTURE_SECRET', 'fixture-only secret')
+        // The fixtures are owned by the test account, so trust it as an owner (test-only override).
+        start.environment().put('WTI_WORKER_TURN_TRUSTED_UID', TEST_UID)
         def output = file("output-${turn}")
         def process = start.redirectOutput(output).start()
         try {

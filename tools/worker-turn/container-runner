@@ -4,7 +4,8 @@
 # The gate invokes this with no arguments, an empty environment and the validated snapshot on stdin.
 # It reads the worker id from the snapshot, looks up that worker's root-owned config for the image,
 # and starts one container with only that worker's credentials (read-only) and workspace mounted.
-# Exit 64 = bad snapshot or missing setup; 69 = no rootless podman.
+# Exit 64 = bad snapshot or missing setup; 65 = snapshot doesn't assign the run's quest;
+# 69 = no rootless podman.
 # DRAFT (Dooit, WORKER-STATUS-01 01.8); Sys owns review. See README "wtibot-launch".
 set +x
 set -euo pipefail
@@ -14,13 +15,31 @@ snapshot=$(head -c 262145)
 (( ${#snapshot} <= 262144 )) || exit 64
 worker=$(jq -er '.workerId' <<<"$snapshot") || exit 64
 turn=$(jq -er '.turnId' <<<"$snapshot") || exit 64
-[[ "$worker" =~ ^[a-z0-9][a-z0-9._:-]{0,127}$ && "$turn" =~ ^[a-f0-9-]{36}$ ]] || exit 64
+run=$(jq -er '.runId' <<<"$snapshot") || exit 64
+id='^[a-z0-9][a-z0-9._:-]{0,127}$'
+[[ "$worker" =~ $id && "$run" =~ $id && "$turn" =~ ^[a-f0-9-]{36}$ ]] || exit 64
+
+# Quest binding: wtibot-launch wrote the requested quest for this run. Refuse the turn (65) unless
+# the admitted snapshot assigns that quest, and hand the worker only that quest and its waits.
+binding="/var/lib/wtibot/runs/$run.quest"
+[[ -f "$binding" && ! -L "$binding" ]] || exit 64
+quest=$(head -n 1 -- "$binding")
+[[ "$quest" =~ $id ]] || exit 64
+snapshot=$(jq -ce --arg q "$quest" '
+    select(any(.assignments[]; .questId == $q))
+    | .assignments |= map(select(.questId == $q))
+    | .waitingOnMe |= map(select(.questId == $q))' <<<"$snapshot") || exit 65
 
 conf="/etc/wtibot/workers/$worker.conf"
 [[ -f "$conf" && ! -L "$conf" && "$(stat -c '%U' -- "$conf")" == root ]] || exit 64
 setting() { sed -n "s/^$1=//p" -- "$conf" | tail -n 1; }
+# IMAGE must be pinned by digest, so the code that runs can't change behind a moving tag.
 image=$(setting IMAGE)
-[[ -n "$image" ]] || exit 64
+[[ "$image" =~ ^[a-z0-9./_:-]+@sha256:[0-9a-f]{64}$ ]] || exit 64
+# NETWORK is "none" (no network at all) or the name of a podman network the operator created
+# with an egress allowlist (for example, only the model API). Never the default bridge.
+network=$(setting NETWORK)
+[[ "$network" == none || "$network" =~ ^wtibot-[a-z0-9-]{1,48}$ ]] || exit 64
 
 # Both directories are prepared by the operator (James) once per worker, before the first launch,
 # as described in README "Prepare a worker". This script never creates or fills them.
@@ -40,6 +59,7 @@ runtime=/usr/bin/podman
 exec "$runtime" run --rm -i \
     --name "wtibot-$worker-${turn:0:8}" \
     --userns=keep-id --cap-drop=ALL --security-opt=no-new-privileges \
+    --network="$network" --pull=never \
     --pids-limit=512 --memory=4g --cpus=2 \
     --read-only --tmpfs /tmp:rw,size=512m \
     -v "$creds:/run/wtibot/creds:ro" \

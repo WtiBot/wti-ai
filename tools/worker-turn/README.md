@@ -40,7 +40,8 @@ CHECKIN=/usr/lib/wtibot/check-in
 HOST=/usr/lib/wtibot/host
 RUNNER=/usr/lib/wtibot/container-runner
 REPORTER=/usr/lib/wtibot/reporter-AGENT
-IMAGE=localhost/wtibot-worker:latest
+IMAGE=localhost/wtibot-worker@sha256:<64-hex digest of the reviewed image>
+NETWORK=none
 MAX_AGE_SECONDS=120
 TURN_SECONDS=1800
 MAX_TURNS=20
@@ -61,12 +62,18 @@ James runs `sudo -u wti-bot` himself, so no sudoers change is needed.
 ```
 sudo install -d -o root -g root -m 0755 /usr/lib/wtibot /etc/wtibot /etc/wtibot/workers
 sudo install -o root -g root -m 0755 tools/worker-turn/wtibot-launch /usr/bin/wtibot-launch
-sudo install -o wti-bot -g wti-bot -m 0755 tools/worker-turn/check-in tools/worker-turn/container-runner /usr/lib/wtibot/
+sudo install -o root -g root -m 0755 tools/worker-turn/check-in tools/worker-turn/container-runner /usr/lib/wtibot/
 sudo install -d -o wti-bot -g wti-bot -m 0700 /var/lib/wtibot/creds /var/lib/wtibot/work
-sudo install -d -o wti-bot -g wti-bot -m 0755 /var/lib/wtibot/registrar
+sudo install -d -o wti-bot -g wti-bot -m 0755 /var/lib/wtibot/registrar /var/lib/wtibot/runs
 ```
 
-`check-in` requires HOST and RUNNER to be owned by the account that runs it (`wti-bot`) and not group/world writable, so those two are `wti-bot`-owned 0755 inside a root-owned directory. Rootless podman for `wti-bot` may also need subuid/subgid entries and a runtime directory; Sys verifies that on jxn-msi before James installs.
+Every helper (`check-in`, `container-runner`, HOST, REPORTER) is root-owned 0755 in a root-owned directory. `wtibot-launch` and `check-in` both refuse a helper that isn't: owner root, not group/world writable, and every parent directory up to `/` root-owned and not writable. So `wti-bot` can run the helpers but can't replace them or the directory they sit in.
+
+Hardening from Copilot's review (#1):
+- **Network:** the container gets `NETWORK=none` by default. If a worker needs the model API, the operator creates a podman network named `wtibot-<name>` with an egress allowlist and sets `NETWORK=wtibot-<name>`. The default bridge is never used, so mounted tokens can't be sent anywhere else.
+- **Image:** `IMAGE` must be pinned by `@sha256:` digest, and the runner uses `--pull=never`.
+- **One launch per agent:** `wtibot-launch` holds an exclusive lock per agent for the whole launch, and each run ID carries a random suffix.
+- **Quest binding:** the launcher writes the requested quest for the run to `/var/lib/wtibot/runs/RUN.quest`. The runner refuses a turn whose snapshot doesn't assign that quest (exit 65), and gives the worker only that quest. Rootless podman for `wti-bot` may also need subuid/subgid entries and a runtime directory; Sys verifies that on jxn-msi before James installs.
 
 Undo removes only the installed programs. It never deletes worker configs, credentials, workspaces or registrar state:
 
