@@ -183,11 +183,17 @@ fi
 # that exact turn with the host, clears it by passing its id with --accept-unresolved.
 if [[ "$unresolved" != null ]]; then
     pending=$(jq -r '.turn' <<< "$unresolved")
-    if [[ -n "$accept_unresolved" && "$accept_unresolved" == "$pending" ]]; then
+    # The flag alone isn't enough, since anything running as wti-bot could pass it: root must also
+    # have written that exact turn id into the agent's approval file in the root-owned locks folder
+    # (echo TURN | sudo tee /var/lib/wtibot/locks/AGENT.accept). A stale file names an old turn and
+    # matches nothing new.
+    approval="$state/locks/$agent.accept"
+    if [[ -n "$accept_unresolved" && "$accept_unresolved" == "$pending" ]] && protected_file "$approval" &&
+            [[ "$(head -n 1 -- "$approval")" == "$pending" ]]; then
         printf 'wtibot-launch: unresolved turn %s accepted as reconciled by the operator\n' "$pending" >&2
         unresolved=null
     else
-        die "turn $pending is unresolved ($(jq -r '.detail' <<< "$unresolved")); reconcile it with the host, then rerun with --accept-unresolved $pending" 79
+        die "turn $pending is unresolved ($(jq -r '.detail' <<< "$unresolved")); reconcile it with the host, write the turn id as root to $approval, then rerun with --accept-unresolved $pending" 79
     fi
 fi
 

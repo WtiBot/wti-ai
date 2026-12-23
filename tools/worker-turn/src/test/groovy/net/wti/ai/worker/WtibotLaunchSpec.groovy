@@ -106,6 +106,10 @@ MAX_TURNS=3
         file('checkin-exit').text = '10'
         def blocked = launch()
         def wrongId = launch('--accept-unresolved', '00000000-0000-4000-8000-000000000000')
+        def flagOnly = launch('--accept-unresolved', pending)      // no root-written approval yet
+        approve('00000000-0000-4000-8000-000000000000')
+        def otherApproval = launch('--accept-unresolved', pending) // approval names another turn
+        approve(pending)
         def accepted = launch('--accept-unresolved', pending)
 
         then:
@@ -113,6 +117,8 @@ MAX_TURNS=3
         blocked.code == 79
         blocked.output.contains("turn $pending is unresolved")
         wrongId.code == 79
+        flagOnly.code == 79
+        otherApproval.code == 79
         accepted.code == 0
         lines('checkins').size() == 2       // the blocked launches ran nothing
         record().state == 'done'
@@ -199,6 +205,13 @@ MAX_TURNS=3
 
         where:
         code << ['74', '76', '77', '78']
+    }
+
+    /** The operator's approval: the turn id in the root-owned (here: test-owned) locks folder. */
+    private void approve(String turn) {
+        def f = file("root/var/lib/wtibot/locks/${AGENT}.accept")
+        f.text = turn + '\n'
+        mode(f, 'rw-r--r--')
     }
 
     private Map launch(String... extra) { finish(start(extra)) }
