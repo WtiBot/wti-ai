@@ -103,6 +103,16 @@ private_dir "$creds" && private_dir "$work" || exit 64
 runtime="$root/usr/bin/podman"
 [[ -x "$runtime" ]] || exit 69
 protected_file "$runtime" || exit 64
+# The runner starts with a scrubbed environment (env -i), so rootless podman's HOME and runtime
+# folder are derived from the account itself, never inherited: the home from the password database
+# (a real folder this account owns) and /run/user/UID (a real 0700 folder this account owns, which
+# exists while the account lingers or is logged in). Without them podman is unavailable (69).
+uid=$(id -u)
+HOME=$(getent passwd "$uid" | cut -d: -f6)
+XDG_RUNTIME_DIR="$root/run/user/$uid"
+[[ -n "$HOME" && -d "$HOME" && ! -L "$HOME" && $(stat -c %u -- "$HOME") == "$uid" ]] || exit 69
+[[ -d "$XDG_RUNTIME_DIR" && ! -L "$XDG_RUNTIME_DIR" && $(stat -c '%u %a' -- "$XDG_RUNTIME_DIR") == "$uid 700" ]] || exit 69
+export HOME XDG_RUNTIME_DIR
 
 # One container per worker at a time. Hold a per-worker lock from this check until the container
 # has ended, so two runner invocations (with or without the launcher) can't both pass the check and

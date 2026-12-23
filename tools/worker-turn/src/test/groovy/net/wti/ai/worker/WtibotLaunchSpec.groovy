@@ -50,6 +50,9 @@ MAX_TURNS=3
         ['registrar', 'runs', 'locks'].each { file("root/var/lib/wtibot/$it").mkdirs() }
         file("root/var/lib/wtibot/locks/${AGENT}.launch.lock").text = ''
         file('root/usr/bin').mkdirs()
+        def runtimeDir = file("root/run/user/${['id', '-u'].execute().text.trim()}")
+        runtimeDir.mkdirs()
+        Files.setPosixFilePermissions(runtimeDir.toPath(), PosixFilePermissions.fromString('rwx------'))
         file('root/usr/bin/podman').text = getClass().getResource('fixtures/podman').getText('UTF-8')
         mode(file('root/usr/bin/podman'), 'rwx------')
         mode(file("root/var/lib/wtibot/locks/${AGENT}.launch.lock"), 'rw-r--r--')
@@ -208,6 +211,19 @@ MAX_TURNS=3
 
         where:
         code << ['74', '76', '77', '78']
+    }
+
+    def 'a missing rootless runtime folder refuses (69) before anything is admitted'() {
+        given:
+        file("root/run/user/$TEST_UID").deleteDir()
+
+        when:
+        def result = launch()
+
+        then:
+        result.code == 69
+        result.output.contains('rootless podman')
+        !file('checkins').exists()
     }
 
     def 'a container still running for this agent refuses before admission (73)'() {

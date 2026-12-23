@@ -102,6 +102,16 @@ done
 # podman too: the launcher asks it, before every admission, whether this agent still has a container.
 runtime="$root/usr/bin/podman"
 protected "$runtime" || die "podman is not a protected install: $runtime" 69
+# Ask podman in the same context the runner uses: HOME and /run/user/UID derived from the account,
+# never inherited (sudo resets them), exactly as container-runner does.
+uid=$(id -u)
+HOME=$(getent passwd "$uid" | cut -d: -f6)
+XDG_RUNTIME_DIR="$root/run/user/$uid"
+[[ -n "$HOME" && -d "$HOME" && ! -L "$HOME" && $(stat -c %u -- "$HOME") == "$uid" ]] ||
+    die "$(id -un)'s home folder is missing or not its own, so rootless podman can't run" 69
+[[ -d "$XDG_RUNTIME_DIR" && ! -L "$XDG_RUNTIME_DIR" && $(stat -c '%u %a' -- "$XDG_RUNTIME_DIR") == "$uid 700" ]] ||
+    die "$XDG_RUNTIME_DIR is missing or unsafe (enable linger: loginctl enable-linger $(id -un)); rootless podman can't run" 69
+export HOME XDG_RUNTIME_DIR
 
 # --- One launch per agent --------------------------------------------------------------------
 # Hold an exclusive lock for the whole launch, so two launches of the same agent can't run turns
@@ -273,8 +283,9 @@ for (( n = 1; n <= max_turns; n++ )); do
     # turn takes it after admission. The remaining gap needs a direct runner start by wti-bot itself,
     # which James decided to trust for now (README "Account boundary").
     runner_lockfile="$state/locks/$agent.runner.lock"
+    # Probed through a read-only descriptor, as the runner holds it: wti-bot can't write the file.
     if [[ -z "$live" ]] && protected_file "$runner_lockfile" &&
-            ! flock -n "$runner_lockfile" true 2>/dev/null; then
+            ! ( exec {probe}<"$runner_lockfile" && flock -n "$probe" ) 2>/dev/null; then
         live='runner lock held'
     fi
     if [[ -n "$live" ]]; then

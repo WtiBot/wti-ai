@@ -34,6 +34,9 @@ class ContainerRunnerSpec extends Specification {
         file('container-runner').text = copy
         mode('container-runner', 'rwx------')
         dirs 'root/etc/wtibot/workers', 'root/var/lib/wtibot/runs', 'root/var/lib/wtibot/locks', 'root/usr/bin', 'root/podman-state'
+        def runtimeDir = file("root/run/user/${['id', '-u'].execute().text.trim()}")
+        runtimeDir.mkdirs()
+        Files.setPosixFilePermissions(runtimeDir.toPath(), PosixFilePermissions.fromString('rwx------'))
         file("root/var/lib/wtibot/locks/${WORKER}.runner.lock").text = ''
         mode("root/var/lib/wtibot/locks/${WORKER}.runner.lock", 'rw-r--r--')
         file("root/etc/wtibot/workers/${WORKER}.conf").text = 'IMAGE=registry.example/worker@sha256:' + ('a' * 64) + '\n'
@@ -200,6 +203,32 @@ class ContainerRunnerSpec extends Specification {
 
         then:
         result.code == 64
+        calls().isEmpty()
+    }
+
+    def 'podman runs with the account\'s own home and runtime folder, not inherited ones'() {
+        given:
+        def uid = ['id', '-u'].execute().text.trim()
+        def home = ['getent', 'passwd', uid].execute().text.split(':')[5]
+
+        when:
+        def result = run()
+
+        then:
+        result.code == 10
+        file('root/podman-state/env').readLines().toSet() == [home + ' ' + file("root/run/user/$uid").path].toSet()
+    }
+
+    def 'without its own 0700 runtime folder the runner refuses (69) and podman is never called'() {
+        given:
+        def runtimeDir = file("root/run/user/${['id', '-u'].execute().text.trim()}")
+        Files.setPosixFilePermissions(runtimeDir.toPath(), PosixFilePermissions.fromString('rwxr-xr-x'))
+
+        when:
+        def result = run()
+
+        then:
+        result.code == 69
         calls().isEmpty()
     }
 
