@@ -461,6 +461,12 @@ jdks() {
 metrics() {
     say '== 5. Prometheus, node exporter, cAdvisor (127.0.0.1 only)'
     local want=() p
+    # The failure cleanup is armed before any check can stop the run, so a failed preflight (say, no
+    # APT candidate for one package) still stops and disables metrics units that already exist.
+    if [[ $mode == --apply ]]; then
+        units=(prometheus prometheus-node-exporter cadvisor)
+        trap 'metrics_down; drop_policy' EXIT
+    fi
     for p in prometheus prometheus-node-exporter; do
         installed "$p" || { candidate "$p" || die "$p has no APT candidate."; want+=("$p"); }
     done
@@ -473,8 +479,7 @@ metrics() {
     (( cadvisor )) && units+=(cadvisor)
     if [[ $mode == --apply ]]; then
         # Until every unit is confirmed listening on 127.0.0.1 only, any failure stops and disables
-        # the metrics units, so nothing is left serving (or set to start) on all addresses.
-        trap 'metrics_down; drop_policy' EXIT
+        # the metrics units (trap armed above), so nothing is left serving on all addresses.
         if (( ${#want[@]} )); then
             # Keep new services from starting at install time, before they are bound to localhost.
             # An existing policy-rc.d belongs to someone else: stop rather than replace or remove it.
