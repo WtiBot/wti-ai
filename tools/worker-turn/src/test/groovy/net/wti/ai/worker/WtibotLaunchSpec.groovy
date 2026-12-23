@@ -1,0 +1,188 @@
+package net.wti.ai.worker
+
+import groovy.json.JsonSlurper
+import spock.lang.Specification
+import spock.lang.TempDir
+import spock.lang.Timeout
+
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.TimeUnit
+
+/**
+ * Drives a copy of the real {@code tools/worker-turn/wtibot-launch} against a fake HOST and a fake
+ * check-in gate (fixtures {@code launch-host} and {@code launch-checkin}). The copy has only its
+ * {@code root=''} and {@code trusted_uid=0} lines rewritten: a temp root for /etc/wtibot and
+ * /var/lib/wtibot, and the test account as a trusted owner. It checks the registrar record, the
+ * launcher's exit codes, signal forwarding (including a stop that lands before check-in starts),
+ * and that unresolved or unreadable records block the next launch.
+ */
+@Timeout(value = 60, unit = TimeUnit.SECONDS)
+class WtibotLaunchSpec extends Specification {
+    @TempDir Path dir
+    static final String AGENT = 'agent-one'
+    static final String QUEST = 'quest-one'
+    static final String TEST_UID = ['id', '-u'].execute().text.trim()
+
+    def setup() {
+        script 'launch-host', 'host'
+        script 'launch-checkin', 'check-in'
+        script 'launch-checkin', 'runner'   // never called: check-in is faked; it only has to be a protected install
+        def source = new File('wtibot-launch').text
+        def copy = source.replaceFirst(/(?m)^root=''$/, "root='${file('root').path}'")
+                         .replaceFirst(/(?m)^trusted_uid=0$/, "trusted_uid=$TEST_UID")
+        assert copy != source
+        file('wtibot-launch').text = copy
+        mode(file('wtibot-launch'), 'rwx------')
+        def conf = file('root/etc/wtibot/workers/' + AGENT + '.conf')
+        conf.parentFile.mkdirs()
+        conf.text = """CHECKIN=${file('check-in').path}
+HOST=${file('host').path}
+RUNNER=${file('runner').path}
+REPORTER=-
+MAX_AGE_SECONDS=30
+TURN_SECONDS=5
+MAX_TURNS=3
+"""
+        mode(conf, 'rw-r--r--')
+    }
+
+    def 'a done turn is recorded as done and the launch exits 0'() {
+        when:
+        def result = launch()
+
+        then:
+        result.code == 0
+        record().state == 'done'
+        record().unresolved == null
+        lines('checkins').size() == 1
+    }
+
+    def 'a stop that lands before check-in starts still stops check-in and is recorded (startup race)'() {
+        given:
+        file('checkin-sleep').createNewFile()
+        file('signal-on-revision').createNewFile()
+
+        when:
+        def result = launch()
+
+        then:
+        result.code == 130
+        record().state == 'stopped'
+        record().detail.startsWith('launcher interrupted')
+        !file('checkin-done').exists()      // check-in was stopped, not left to run
+    }
+
+    def 'a stop while check-in runs is forwarded to it and recorded with its result'() {
+        given:
+        file('checkin-sleep').createNewFile()
+
+        when:
+        def process = start()
+        waitFor { file('checkins').exists() }
+        sleep 200
+        process.destroy()                    // TERM
+        def result = finish(process)
+
+        then:
+        result.code == 130
+        lines('checkin-term').size() == 1
+        record().state == 'stopped'
+        record().detail == 'launcher interrupted; turn exited 143'
+    }
+
+    def 'an uncertain admission (77) blocks every later launch until that exact turn is accepted'() {
+        given:
+        file('checkin-exit').text = '77'
+
+        when:
+        def first = launch()
+        def pending = record().turn
+        file('checkin-exit').text = '10'
+        def blocked = launch()
+        def wrongId = launch('--accept-unresolved', '00000000-0000-4000-8000-000000000000')
+        def accepted = launch('--accept-unresolved', pending)
+
+        then:
+        first.code == 77
+        blocked.code == 79
+        blocked.output.contains("turn $pending is unresolved")
+        wrongId.code == 79
+        accepted.code == 0
+        lines('checkins').size() == 2       // the blocked launches ran nothing
+        record().state == 'done'
+        record().unresolved == null
+    }
+
+    def 'an unreadable registrar record (#kind) refuses with 79 and is left as it was'() {
+        given:
+        def registrar = file("root/var/lib/wtibot/registrar/${AGENT}.json")
+        registrar.parentFile.mkdirs()
+        registrar.text = content
+
+        when:
+        def result = launch()
+
+        then:
+        result.code == 79
+        result.output.contains('is unreadable')
+        registrar.text == content
+        !file('checkins').exists()
+
+        where:
+        kind          | content
+        'truncated'   | '{"state":"done","tu'
+        'empty'       | ''
+        'an array'    | '[1,2]'
+        'bad carry'   | '{"state":"done","unresolved":"junk"}'
+    }
+
+    private Map launch(String... extra) { finish(start(extra)) }
+
+    private Process start(String... extra) {
+        def command = ['/bin/bash', file('wtibot-launch').path, AGENT, QUEST] + (extra as List)
+        def process = new ProcessBuilder(command).redirectErrorStream(true)
+                .redirectOutput(file('output')).start()
+        file('launcher.pid').text = process.pid().toString()
+        process
+    }
+
+    private Map finish(Process process) {
+        try {
+            assert process.waitFor(20, TimeUnit.SECONDS): 'launcher fixture timed out'
+            return [code: process.exitValue(), output: file('output').getText('UTF-8')]
+        } finally {
+            file('launcher.pid').delete()
+            if (process.isAlive()) {
+                def children = process.toHandle().descendants().toList()
+                process.destroyForcibly()
+                children.reverseEach { it.destroyForcibly() }
+            }
+        }
+    }
+
+    private static void waitFor(Closure<Boolean> condition) {
+        def by = System.currentTimeMillis() + 10_000
+        while (!condition()) {
+            assert System.currentTimeMillis() < by: 'condition not met in time'
+            sleep 50
+        }
+    }
+
+    private Map record() {
+        new JsonSlurper().parse(file("root/var/lib/wtibot/registrar/${AGENT}.json")) as Map
+    }
+    private List<String> lines(String name) { file(name).exists() ? file(name).readLines('UTF-8') : [] }
+    private File file(String name) { dir.resolve(name).toFile() }
+    private static void mode(File f, String perms) {
+        Files.setPosixFilePermissions(f.toPath(), PosixFilePermissions.fromString(perms))
+    }
+
+    private void script(String fixture, String name) {
+        def resource = getClass().getResource("fixtures/$fixture")
+        assert resource : "missing fixture script $fixture"
+        file(name).text = resource.getText('UTF-8')
+        mode(file(name), 'rwx------')
+    }
+}

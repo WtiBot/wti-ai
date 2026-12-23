@@ -1,0 +1,11 @@
+#!/bin/bash
+# Fake check-in gate for the launcher spec. Records "AGENT TURN" per call, then exits with the
+# code in checkin-exit (default 10, quest done). checkin-sleep: wait to be stopped instead, and
+# record the TERM it gets.
+set -euo pipefail
+d=$(dirname "$0")
+trap 'echo "$6" >> "$d/checkin-term"; exit 143' TERM
+printf '%s %s\n' "$4" "$6" >> "$d/checkins"
+if [[ -e "$d/checkin-sleep" ]]; then sleep 10 & wait $!; fi
+echo "$6" >> "$d/checkin-done"
+exit "$(cat "$d/checkin-exit" 2>/dev/null || echo 10)"
