@@ -71,6 +71,7 @@ observation() {
 # Exit 75 means "blocked before the worker ran"; the launcher shows that as a blocked turn.
 # Exit 76 (below) means an admitted turn ended but its clock-out was not confirmed.
 # Exit 77 (below) means admission is uncertain: the host may have admitted the turn.
+# Exit 78 (below) means clock-out was unconfirmed and the container was not confirmed gone.
 blocked() { observation "$1"; exit 75; }
 # Every host call is bounded, so a hung host blocks the turn instead of hanging it.
 call_host() { timeout -k 1s 3s "$host" "$@" 2>/dev/null; }
@@ -191,9 +192,12 @@ else
     child=
     # Deadline: the runner was stopped by TERM/KILL at TURN_SECONDS (not by us, not on its own
     # terms). Report 124 as timeout would; any other code (like 74) is kept as the runner gave it.
-    if (( ! cancelled && SECONDS - started >= turn_seconds )) && (( rc == 143 || rc == 137 )); then
+    if (( ! cancelled && SECONDS - started >= turn_seconds )) && (( rc == 143 )); then
         rc=124
     fi
+    # 137: the runner itself was KILLed (after the 45s window), so it never confirmed the container
+    # was gone. Report that as 74, never as a plain deadline.
+    if (( rc == 137 )); then rc=74; fi
 fi
 ran_cancelled=$cancelled   # a signal during clock-out below doesn't change how the turn ended
 
@@ -201,8 +205,10 @@ ran_cancelled=$cancelled   # a signal during clock-out below doesn't change how 
 # Exit 76 (not 75) means the turn was admitted and ended (the runner or the worker may have stopped
 # it; the rc says which) but its clock-out wasn't confirmed, so the launcher can tell it apart from a
 # turn that was refused before admission.
+# Exit 78 is 76 plus 74: clock-out unconfirmed AND the container not confirmed gone.
 if ! call_host clock-out "$worker" "$run" "$turn" "$revision" "$rc" >/dev/null; then
     observation "blocked: admitted turn ended (exit $rc) but clock-out was not confirmed"
+    if (( rc == 74 )); then exit 78; fi
     exit 76
 fi
 if (( ran_cancelled )); then observation "admitted; cancelled (exit $rc)"
