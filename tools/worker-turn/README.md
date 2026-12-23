@@ -52,8 +52,8 @@ MAX_TURNS=20
 James prepares each worker before its first launch. Nothing in these scripts creates credentials.
 
 - `/etc/wtibot/workers/AGENT.conf`: root-owned, 0644, settings as above.
-- `/var/lib/wtibot/creds/AGENT/`: `wti-bot` 0700. Only that worker's least-privilege secrets: its Engineering-only `log-mcp` reporter seat and, if needed, a repo-scoped token. Never a general-purpose GitHub credential.
-- `/var/lib/wtibot/work/AGENT/`: `wti-bot` 0700. The worker's checkout for its quest.
+- `/var/lib/wtibot/creds/AGENT/`: `wti-bot` 0700, created by the operator inside the root-owned `/var/lib/wtibot/creds` (so wti-bot can't swap it for a link; the runner checks this). Only that worker's least-privilege secrets: its Engineering-only `log-mcp` reporter seat and, if needed, a repo-scoped token. Never a general-purpose GitHub credential.
+- `/var/lib/wtibot/work/AGENT/`: `wti-bot` 0700, inside the root-owned `/var/lib/wtibot/work`. The worker's checkout for its quest.
 
 ### Install (not yet approved: wait for Sys's review and the HOST adapter)
 
@@ -63,7 +63,7 @@ James runs `sudo -u wti-bot` himself, so no sudoers change is needed.
 sudo install -d -o root -g root -m 0755 /usr/lib/wtibot /etc/wtibot /etc/wtibot/workers
 sudo install -o root -g root -m 0755 tools/worker-turn/wtibot-launch /usr/bin/wtibot-launch
 sudo install -o root -g root -m 0755 tools/worker-turn/check-in tools/worker-turn/container-runner /usr/lib/wtibot/
-sudo install -d -o wti-bot -g wti-bot -m 0700 /var/lib/wtibot/creds /var/lib/wtibot/work
+sudo install -d -o root -g root -m 0755 /var/lib/wtibot /var/lib/wtibot/creds /var/lib/wtibot/work
 sudo install -d -o wti-bot -g wti-bot -m 0755 /var/lib/wtibot/registrar /var/lib/wtibot/runs
 ```
 

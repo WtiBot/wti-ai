@@ -39,18 +39,29 @@ snapshot=$(jq -ce --arg q "$quest" '
 # The config must be a protected file by the same rule wtibot-launch applies (the runner can be
 # invoked without the launcher, so it checks again): root-owned, not group/world writable, not a
 # symlink, and every parent up to / root-owned, not a symlink and not writable (sticky dirs allowed).
-protected_file() {
-    local dir owner mode
-    [[ $1 == /* && -f $1 && ! -L $1 ]] || return 1
-    owner=$(stat -c '%u' -- "$1") && mode=$(stat -c '%a' -- "$1") || return 1
-    [[ $owner == 0 ]] && (( (8#$mode & 022) == 0 )) || return 1
-    dir=$1
+protected_parents() {
+    local dir=$1 owner mode
     while [[ $dir != / ]]; do
         dir=$(dirname -- "$dir")
         [[ ! -L $dir ]] || return 1
         owner=$(stat -c '%u' -- "$dir") && mode=$(stat -c '%a' -- "$dir") || return 1
         [[ $owner == 0 ]] && (( (8#$mode & 022) == 0 || (8#$mode & 01000) != 0 )) || return 1
     done
+}
+protected_file() {
+    local owner mode
+    [[ $1 == /* && -f $1 && ! -L $1 ]] || return 1
+    owner=$(stat -c '%u' -- "$1") && mode=$(stat -c '%a' -- "$1") || return 1
+    [[ $owner == 0 ]] && (( (8#$mode & 022) == 0 )) && protected_parents "$1"
+}
+# private_dir DIR: a real directory (not a symlink) owned by this account (wti-bot), mode 0700,
+# whose parents are all root-owned and unwritable, so the account can't swap it for a link to
+# another worker's directory.
+private_dir() {
+    local owner mode
+    [[ $1 == /* && -d $1 && ! -L $1 ]] || return 1
+    owner=$(stat -c '%u' -- "$1") && mode=$(stat -c '%a' -- "$1") || return 1
+    [[ $owner == "$(id -u)" && $mode == 700 ]] && protected_parents "$1"
 }
 conf="/etc/wtibot/workers/$worker.conf"
 protected_file "$conf" || exit 64
@@ -68,13 +79,13 @@ network=$(setting NETWORK)
 
 # Both directories are prepared by the operator (James) once per worker, before the first launch,
 # as described in README "Prepare a worker". This script never creates or fills them.
-#   creds: wti-bot 0700. Only this worker's least-privilege secrets: its Engineering-only log-mcp
+#   creds: wti-bot 0700, inside root-owned 0755 /var/lib/wtibot/creds. Only this worker's least-privilege secrets: its Engineering-only log-mcp
 #          reporter seat and, if the quest needs it, a repo-scoped token. Never a general-purpose
 #          GitHub credential.
-#   work:  wti-bot 0700. The worker's own checkout/worktree for its quest.
+#   work:  wti-bot 0700, inside root-owned 0755 /var/lib/wtibot/work. The worker's own checkout/worktree for its quest.
 creds="/var/lib/wtibot/creds/$worker"
 work="/var/lib/wtibot/work/$worker"
-[[ -d "$creds" && -d "$work" ]] || exit 64
+private_dir "$creds" && private_dir "$work" || exit 64
 
 # Rootless podman runs as wti-bot itself; docker group membership would be root-equivalent.
 runtime=/usr/bin/podman
