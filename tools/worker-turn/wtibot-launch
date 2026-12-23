@@ -122,14 +122,29 @@ started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 # admission or clock-out unconfirmed, or a container not confirmed stopped), carry it forward as "unresolved" so the next record doesn't erase the
 # turn the host has to reconcile. A record that was resolved carries nothing new, and one already
 # carried stays carried: clearing it is the host's job once it has reconciled that turn.
+# A record that exists but can't be read as one JSON object (truncated, malformed, a symlink, not a
+# file) may have been the only evidence of an admitted turn, so it fails closed: nothing is launched
+# or overwritten until the operator has reconciled with the host and moved the record aside.
 unresolved=null
-if [[ -f "$registrar" && ! -L "$registrar" ]]; then
-    unresolved=$(jq -c '
-        if (.state == "checking-in" or (.detail // "" | test("interrupted|clock-out unconfirmed|admission unconfirmed|could not be confirmed stopped")))
+if [[ -e "$registrar" || -L "$registrar" ]]; then
+    bad_record() {
+        die "registrar record $registrar is unreadable ($1); reconcile this agent's last turn with the host, then move the record aside and rerun" 79
+    }
+    [[ -f "$registrar" && ! -L "$registrar" && -r "$registrar" ]] || bad_record 'not a readable regular file'
+    unresolved=$(jq -ce '
+        if type != "object" then error("not an object")
+        elif (.state == "checking-in" or (.detail // "" | test("interrupted|clock-out unconfirmed|admission unconfirmed|could not be confirmed stopped")))
            and (.turn // "") != ""
         then {runId, turn, state, detail, updatedAt}
-        else (.unresolved // null) end' -- "$registrar" 2>/dev/null) || unresolved=null
-    [[ -n "$unresolved" ]] || unresolved=null
+        else (.unresolved // null)
+             | if . == null or (type == "object" and (.turn | type) == "string" and .turn != "") then .
+               else error("bad unresolved") end
+        end' -- "$registrar" 2>/dev/null) && rc=0 || rc=$?
+    # -e exits 1 when the result is null (nothing unresolved); any other failure means unreadable.
+    if (( rc == 1 )) && [[ $unresolved == null ]]; then :
+    elif (( rc != 0 )) || [[ -z "$unresolved" ]]; then bad_record 'malformed or truncated'
+    fi
+    [[ $(jq -s 'length' -- "$registrar" 2>/dev/null) == 1 ]] || bad_record 'not exactly one JSON value'
 fi
 # An unresolved turn blocks every new turn for this agent: the host may already have admitted it,
 # and a second admission would leave two turns to reconcile. Only the operator, after reconciling
