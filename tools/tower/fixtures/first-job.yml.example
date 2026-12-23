@@ -1,0 +1,57 @@
+# Inactive review fixture. Copy into an approved repository only after review.
+# The operator verifies the private repo, protected ref, full workflow SHA and
+# immutable OCI digest outside the guest. The runner uses a fresh non-admin
+# login and container; the toolchain image is the only shared build input.
+# Queue first, then create the repo-scoped JIT runner for this run ID only.
+name: Tower CI first job
+'on':
+  workflow_dispatch:
+    inputs:
+      trusted_sha:
+        description: Full reviewed commit SHA at the selected protected ref
+        required: true
+        type: string
+      worker_login:
+        description: Expected non-admin login inside the disposable worker
+        required: true
+        type: string
+      toolchain_digest:
+        description: Approved OCI toolchain digest (verified by the operator)
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  smoke:
+    if: github.event.repository.private == true && github.sha == inputs.trusted_sha && github.run_attempt == 1
+    runs-on: ${{ format('toolchain-smoke-{0}', github.run_id) }}
+    timeout-minutes: 5
+    steps:
+      - name: Check identity, clean workspace and offline Git
+        shell: bash
+        env:
+          WORKER_LOGIN: ${{ inputs.worker_login }}
+          TOOLCHAIN_DIGEST: ${{ inputs.toolchain_digest }}
+          REVIEWED_SHA: ${{ inputs.trusted_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" == "$REVIEWED_SHA" && "$GITHUB_WORKFLOW_SHA" == "$REVIEWED_SHA" ]]
+          [[ $(id -un) == "$WORKER_LOGIN" && $(id -u) != 0 ]]
+          [[ $TOOLCHAIN_DIGEST =~ ^sha256:[[:xdigit:]]{64}$ ]]
+          case " $(id -Gn) " in
+            *" sudo "*|*" wheel "*|*" docker "*|*" libvirt "*|*" lxd "*|*" disk "*) exit 1 ;;
+          esac
+          [[ -z ${SSH_AUTH_SOCK:-} && -z ${DOCKER_HOST:-} && -z ${CONTAINER_HOST:-} ]]
+          for socket in /var/run/docker.sock /run/podman/podman.sock "/run/user/$(id -u)/podman/podman.sock"; do
+            [[ ! -e "$socket" ]]
+          done
+          cd -- "$GITHUB_WORKSPACE"
+          shopt -s nullglob dotglob
+          entries=(*)
+          (( ${#entries[@]} == 0 ))
+          umask 077
+          git init --quiet --initial-branch=smoke .
+          printf '%s\n' 'Tower first job' > fixture.txt
+          git add -- fixture.txt
+          [[ $(git show :fixture.txt) == 'Tower first job' ]]
+          printf 'PASS run=%s sha=%s user=%s tool="%s"\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$(id -un)" "$(git --version)"
