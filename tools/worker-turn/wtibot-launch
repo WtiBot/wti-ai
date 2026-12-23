@@ -180,8 +180,10 @@ if [[ -e "$registrar" || -L "$registrar" ]]; then
         then error("unknown state")
         elif (.turn | type) != "string" or (.detail | type) != "string" then error("bad turn or detail")
         elif .state == "checking-in" and .turn == "" then error("checking-in without a turn")
-        elif (.state == "checking-in" or (.detail | test("interrupted|clock-out unconfirmed|admission unconfirmed|could not be confirmed stopped")))
-           and .turn != ""
+        # Structured state only: a record left checking-in is an admission whose outcome is unknown;
+        # every other uncertain end was written with its own unresolved entry. Free text (a quest
+        # name, a detail) never decides it.
+        elif .state == "checking-in" and .turn != ""
         then {runId, turn, state, detail, updatedAt}
         else (.unresolved // null)
              | if . == null or (type == "object" and (.turn | type) == "string" and .turn != "") then .
@@ -333,8 +335,10 @@ for (( n = 1; n <= max_turns; n++ )); do
         *)   result="turn exited $rc" ;;
     esac
     # A turn whose admission, clock-out or container stop is uncertain (or that was interrupted) is
-    # recorded as unresolved right away, so the next launch refuses (79) until it is reconciled.
-    if (( interrupted )) || [[ $rc =~ ^(73|74|76|77|78)$ ]]; then
+    # recorded as unresolved right away, so the next launch refuses (79) until it is reconciled. Only
+    # check-in's known outcomes confirm the turn was closed; any other code (check-in killed, 137, or
+    # crashed) leaves an admitted turn possibly open, so it is unresolved too.
+    if (( interrupted )) || ! [[ $rc =~ ^(0|10|11|64|65|69|70|75|124)$ ]]; then
         detail=$result; (( interrupted == 0 )) || detail="launcher interrupted; $result"
         unresolved=$(jq -cn --arg r "$run" --arg t "$turn" --arg d "$detail" \
             --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{runId:$r, turn:$t, state:"blocked", detail:$d, updatedAt:$at}')

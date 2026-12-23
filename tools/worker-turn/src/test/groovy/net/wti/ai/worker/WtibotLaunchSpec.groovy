@@ -228,7 +228,20 @@ MAX_TURNS=3
         record().unresolved.state == 'blocked'
 
         where:
-        code << ['74', '76', '77', '78']
+        code << ['74', '76', '77', '78', '137', '1']
+    }
+
+    def 'words in a finished record\'s detail never make it unresolved'() {
+        given: 'a closed turn whose detail happens to contain "interrupted" (a quest name)'
+        def registrar = file("root/var/lib/wtibot/registrar/${AGENT}.json")
+        registrar.text = '{"version":1,"agent":"agent-one","quest":"quest-interrupted","runId":"r","pid":1,"state":"blocked","turn":"t","detail":"snapshot does not assign quest quest-interrupted","startedAt":"a","updatedAt":"b","unresolved":null}'
+
+        when:
+        def result = launch()
+
+        then:
+        result.code == 0
+        file('checkins').exists()
     }
 
     def 'a missing rootless runtime folder refuses (69) before anything is admitted'() {
