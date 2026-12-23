@@ -49,6 +49,9 @@ MAX_TURNS=3
         // The operator's state folders and the root-owned per-agent lock (README "Prepare a worker").
         ['registrar', 'runs', 'locks'].each { file("root/var/lib/wtibot/$it").mkdirs() }
         file("root/var/lib/wtibot/locks/${AGENT}.launch.lock").text = ''
+        file('root/usr/bin').mkdirs()
+        file('root/usr/bin/podman').text = getClass().getResource('fixtures/podman').getText('UTF-8')
+        mode(file('root/usr/bin/podman'), 'rwx------')
         mode(file("root/var/lib/wtibot/locks/${AGENT}.launch.lock"), 'rw-r--r--')
     }
 
@@ -205,6 +208,20 @@ MAX_TURNS=3
 
         where:
         code << ['74', '76', '77', '78']
+    }
+
+    def 'a container still running for this agent refuses before admission (73)'() {
+        given:
+        file("root/podman-state/containers/wtibot-${AGENT}-41000000").with { parentFile.mkdirs(); text = '' }
+
+        when:
+        def result = launch()
+
+        then:
+        result.code == 73
+        result.output.contains('nothing was admitted')
+        !file('checkins').exists()
+        record().state == 'blocked'
     }
 
     /** The operator's approval: the turn id in the root-owned (here: test-owned) locks folder. */

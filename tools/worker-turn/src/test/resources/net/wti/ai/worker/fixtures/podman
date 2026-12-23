@@ -3,7 +3,8 @@
 # the temp root, records every call, and plays a worker container for `run`.
 # Markers in podman-state/: signal-on-ps / signal-on-run (stop the runner at that moment, by the pid
 # in runner.pid), run-exit (the worker's exit code), run-sleep (the worker waits to be stopped),
-# stuck (stop, kill and rm fail and the container stays).
+# stuck (stop, kill and rm fail and the container stays), client-dies (the client exits 125 and
+# leaves its container running).
 set -euo pipefail
 s=$(cd "$(dirname "$0")/../.." && pwd)/podman-state
 mkdir -p "$s/containers"
@@ -23,6 +24,8 @@ case $1 in
     : > "$s/containers/$name"
     trap '[[ -e "$s/stuck" ]] || rm -f "$s/containers/$name"; exit 143' TERM
     cat > /dev/null
+    # client-dies: the client fails right away and leaves its container running.
+    if [[ -e "$s/client-dies" ]]; then trap - TERM; exit 125; fi
     signalled=0
     if [[ -e "$s/signal-on-run" ]]; then rm -f "$s/signal-on-run"; stop_runner; signalled=1; fi
     # A stopped runner stops this "container"; until then it keeps running.

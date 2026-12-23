@@ -178,6 +178,12 @@ client=$!
 (( cancelled == 0 )) || cancel   # a signal arrived before the client's pid was known
 wait "$client" || rc=$?
 client=
+# The client can exit (or fail) while its container keeps running, so confirm the container is gone
+# before reporting any result; if it isn't, stop it, and if that can't be confirmed, report 74.
+if ! gone; then
+    printf 'container-runner: container %s still there after its client exited %s; stopping it\n' "$name" "$rc" >&2
+    stop_container || { printf 'container-runner: could not confirm container %s stopped\n' "$name" >&2; exit 74; }
+fi
 # The worker's own results pass through; anything else is reported as "worker failed" (70), so a
 # worker can never return a code the launcher reads as a gate or runner refusal.
 case $rc in

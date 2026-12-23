@@ -99,6 +99,9 @@ for helper in "$checkin" "$host" "$runner"; do
     protected "$helper" || die "helper is not a protected install: $helper"
 done
 [[ "$reporter" == - ]] || protected "$reporter" || die "helper is not a protected install: $reporter"
+# podman too: the launcher asks it, before every admission, whether this agent still has a container.
+runtime="$root/usr/bin/podman"
+protected "$runtime" || die "podman is not a protected install: $runtime" 69
 
 # --- One launch per agent --------------------------------------------------------------------
 # Hold an exclusive lock for the whole launch, so two launches of the same agent can't run turns
@@ -155,6 +158,7 @@ if [[ -e "$registrar" || -L "$registrar" ]]; then
         # Every field record() writes must be there with its type, for this agent, or the record is
         # not one this launcher finished writing.
         elif .version != 1 or .agent != $agent or ((.runId | str) and .runId != "" | not)
+             or ((.quest | str) and .quest != "" | not) or (.pid | type) != "number"
              or ((.startedAt | str) and (.updatedAt | str) | not) or (has("unresolved") | not)
              or (.unresolved != null and (.unresolved | turnrec | not))
         then error("incomplete record")
@@ -258,6 +262,16 @@ for (( n = 1; n <= max_turns; n++ )); do
         record blocked "" 'check-in source unavailable (no revision)'
         die 'check-in source unavailable; nothing was run' 75
     fi
+    # A container still running for this agent would make the runner refuse (73) only after the host
+    # admitted the turn. Check before admission instead, so no turn is admitted while one is live.
+    if ! live=$(timeout -k 1s 10s "$runtime" ps -q --filter "name=^wtibot-${agent//./\\.}-[0-9a-f]{8}\$" 2>/dev/null); then
+        record blocked "" 'could not ask podman whether a container is still running'
+        die 'could not ask podman whether a container is still running; nothing was run' 69
+    fi
+    if [[ -n "$live" ]]; then
+        record blocked "" 'an earlier container for this agent is still running; nothing was admitted'
+        die "an earlier container for agent $agent is still running; nothing was admitted" 73
+    fi
     turn=$(cat /proc/sys/kernel/random/uuid)
     record checking-in "$turn"
 
@@ -288,7 +302,7 @@ for (( n = 1; n <= max_turns; n++ )); do
     esac
     # A turn whose admission, clock-out or container stop is uncertain (or that was interrupted) is
     # recorded as unresolved right away, so the next launch refuses (79) until it is reconciled.
-    if (( interrupted )) || [[ $rc =~ ^(74|76|77|78)$ ]]; then
+    if (( interrupted )) || [[ $rc =~ ^(73|74|76|77|78)$ ]]; then
         detail=$result; (( interrupted == 0 )) || detail="launcher interrupted; $result"
         unresolved=$(jq -cn --arg r "$run" --arg t "$turn" --arg d "$detail" \
             --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{runId:$r, turn:$t, state:"blocked", detail:$d, updatedAt:$at}')

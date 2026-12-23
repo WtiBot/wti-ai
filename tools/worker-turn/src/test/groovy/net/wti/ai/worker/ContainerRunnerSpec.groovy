@@ -175,6 +175,25 @@ class ContainerRunnerSpec extends Specification {
         calls().isEmpty()
     }
 
+    def 'a client that dies and leaves its container running gets the container stopped (70) or reports 74'() {
+        given:
+        marker 'client-dies'
+        if (stuck) marker 'stuck'
+
+        when:
+        def result = run()
+
+        then:
+        result.code == code
+        result.output.contains('still there after its client exited 125')
+        containers().isEmpty() == !stuck
+
+        where:
+        stuck || code
+        false || 70
+        true  || 74
+    }
+
     private Map run() { finish(start()) }
 
     private Process start(String assigned = QUEST) {
