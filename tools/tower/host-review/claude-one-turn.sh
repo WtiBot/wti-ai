@@ -59,7 +59,7 @@ if [[ $mode == preflight ]]; then
     exit 0
 fi
 # Stdin remains the original stream. No file reads, wrappers, prompts in argv, or saved transcript.
-timeout -k 5 180 "${native[@]}" "$cli" --safe-mode --restricted --print --model sonnet --input-format text --output-format text \
+timeout -k 5 180 "${native[@]}" "$cli" --safe-mode --restricted --print --model opus --input-format text --output-format text \
     --max-turns 1 --no-session-persistence --tools '' --disallowedTools 'mcp__*' --strict-mcp-config \
     --mcp-config '{"mcpServers":{}}' --disable-slash-commands --permission-mode dontAsk \
     --settings '{"disableAllHooks":true,"disableClaudeAiConnectors":true,"enableArtifact":false,"forceLoginMethod":"claudeai"}' \

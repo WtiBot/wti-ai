@@ -31,7 +31,7 @@ case "$*" in
   case $sc in api-key) a=api_key;; helper) a=api_key_helper;; token) a=oauth_token;; third) p=bedrock;; plan) s=team;; profile) d=/wrong;; logged-out) exit 1;; malformed) echo invalid; exit 0;; esac
   jq -nc --arg a "$a" --arg p "$p" --arg s "$s" --arg d "$d" '{loggedIn:true,authMethod:$a,apiProvider:$p,subscriptionType:$s,configDirectory:$d}';;
  *)
-  expected=(--safe-mode --restricted --print --model sonnet --input-format text --output-format text --max-turns 1 --no-session-persistence
+  expected=(--safe-mode --restricted --print --model opus --input-format text --output-format text --max-turns 1 --no-session-persistence
    --tools '' --disallowedTools 'mcp__*' --strict-mcp-config --mcp-config '{"mcpServers":{}}' --disable-slash-commands --permission-mode dontAsk
    --settings '{"disableAllHooks":true,"disableClaudeAiConnectors":true,"enableArtifact":false,"forceLoginMethod":"claudeai"}' --system-prompt 'Review the task supplied by the user.')
   [[ $# == ${#expected[@]} ]]
