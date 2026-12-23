@@ -120,3 +120,14 @@ bash "$check" retired "$REPO"
 ```
 
 Local regression command: `bash tools/tower/ci/test-trial-check.sh`. It uses real Bash, jq and xmllint with synthetic GitHub responses and a fake libvirt inventory.
+
+## Offline KVM boot proof
+
+From an exact reviewed checkout, on the Tower console, run the helper below. It verifies the Ubuntu LTS guest base against its signed checksum manifest, creates a disposable qcow2 overlay, verifies a paused VM has zero NICs, then boots it. No default network is touched.
+
+```bash
+sudo bash tools/tower/ci/tower-offline-boot.sh --preflight
+sudo bash tools/tower/ci/tower-offline-boot.sh --boot 2 2048
+```
+
+Use the printed private console login; don't paste its password into shared logs. In the guest, run `cloud-init status --wait` and `ls /sys/class/net` (expect only `lo`). Detach the console with Ctrl+] and use the printed exact-UUID stop and cleanup commands. This proves only local KVM boot. Do not register or dispatch a runner until the separate filtered network and disposable guest build preflight pass.
