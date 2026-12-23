@@ -122,9 +122,12 @@ no_link() {
     [[ ! -e $1 ]] || root_only "$1"
 }
 # root_only PATH: PATH is owned by root and not group/world writable.
+# Mode bits alone don't cover POSIX ACLs (a named user could be granted write), so any extended ACL
+# (ls marks it with a trailing +) also stops.
 root_only() {
     [[ $(stat -c %u -- "$1") == 0 ]] || die "$1 is not owned by root; review it by hand."
     (( ( 8#$(stat -c %a -- "$1") & 8#022 ) == 0 )) || die "$1 is writable by others; review it by hand."
+    [[ $(ls -ld -- "$1" | cut -c11) != + ]] || die "$1 has an ACL; review it by hand."
 }
 
 # set_default_args FILE ARGS -> make FILE's ARGS= line exactly ARGS. Refuses if FILE sets
@@ -183,6 +186,13 @@ check_account() {
     shell=$(getent passwd "$u" | cut -d: -f7)
     for s in "$@"; do [[ $shell == "$s" ]] && ok=1; done
     (( ok )) || die "$u has shell $shell; expected one of: $*. Not changed; fix it by hand."
+    # No admin rights by any route: a sudoers rule can name the user directly, without a group.
+    if (( EUID == 0 )) && command -v sudo >/dev/null; then
+        sudo -n -l -U "$u" 2>/dev/null | grep -q 'is not allowed to run sudo' ||
+            die "$u has sudo rights (see: sudo -l -U $u). Remove them by hand first."
+    elif command -v sudo >/dev/null; then
+        say "note: run as root to check that $u has no sudo rights"
+    fi
     say "ok: $u exists (uid $uid), only group $primary, shell $shell"
 }
 
