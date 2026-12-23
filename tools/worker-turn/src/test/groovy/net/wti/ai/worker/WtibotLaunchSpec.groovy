@@ -56,6 +56,8 @@ MAX_TURNS=3
         file('root/usr/bin/podman').text = getClass().getResource('fixtures/podman').getText('UTF-8')
         mode(file('root/usr/bin/podman'), 'rwx------')
         mode(file("root/var/lib/wtibot/locks/${AGENT}.launch.lock"), 'rw-r--r--')
+        file("root/var/lib/wtibot/locks/${AGENT}.runner.lock").text = ''
+        mode(file("root/var/lib/wtibot/locks/${AGENT}.runner.lock"), 'rw-r--r--')
     }
 
     def 'a done turn is recorded as done and the launch exits 0'() {
@@ -69,7 +71,7 @@ MAX_TURNS=3
         lines('checkins').size() == 1
     }
 
-    def 'a stop that lands before check-in starts still stops check-in and is recorded (startup race)'() {
+    def 'a stop that lands before check-in starts ends the launch and check-in is never started (startup race)'() {
         given:
         file('checkin-sleep').createNewFile()
         file('signal-on-revision').createNewFile()
@@ -80,8 +82,23 @@ MAX_TURNS=3
         then:
         result.code == 130
         record().state == 'stopped'
-        record().detail.startsWith('launcher interrupted')
-        !file('checkin-done').exists()      // check-in was stopped, not left to run
+        record().detail == 'launcher interrupted'
+        record().turn == ''                 // no turn was created, so check-in was never invoked
+        !file('checkins').exists()
+    }
+
+    def 'a missing runner lock refuses before admission (64) and is recorded'() {
+        given:
+        file("root/var/lib/wtibot/locks/${AGENT}.runner.lock").delete()
+
+        when:
+        def result = launch()
+
+        then:
+        result.code == 64
+        result.output.contains('runner lock')
+        !file('checkins').exists()
+        record().state == 'blocked'
     }
 
     def 'a stop while check-in runs is forwarded to it and recorded with its result'() {

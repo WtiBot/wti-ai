@@ -282,16 +282,24 @@ for (( n = 1; n <= max_turns; n++ )); do
     # podman ps): refuse too. The probe releases the lock before check-in, since the runner of this
     # turn takes it after admission. The remaining gap needs a direct runner start by wti-bot itself,
     # which James decided to trust for now (README "Account boundary").
+    # The runner refuses (64) without its protected lock, so a missing or unsafe one refuses here,
+    # before admission, rather than after the host has admitted a turn that can't run.
     runner_lockfile="$state/locks/$agent.runner.lock"
+    if ! protected_file "$runner_lockfile"; then
+        record blocked "" "runner lock $runner_lockfile is missing or unsafe; nothing was admitted"
+        die "runner lock $runner_lockfile is missing or unsafe (README \"Prepare a worker\"); nothing was admitted" 64
+    fi
     # Probed through a read-only descriptor, as the runner holds it: wti-bot can't write the file.
-    if [[ -z "$live" ]] && protected_file "$runner_lockfile" &&
-            ! ( exec {probe}<"$runner_lockfile" && flock -n "$probe" ) 2>/dev/null; then
+    if [[ -z "$live" ]] && ! ( exec {probe}<"$runner_lockfile" && flock -n "$probe" ) 2>/dev/null; then
         live='runner lock held'
     fi
     if [[ -n "$live" ]]; then
         record blocked "" 'an earlier container for this agent is still running; nothing was admitted'
         die "an earlier container for agent $agent is still running; nothing was admitted" 73
     fi
+    # A stop that arrived during the checks above ends the launch here, before check-in starts; one
+    # landing after this point is forwarded to check-in below.
+    (( interrupted == 0 )) || break
     turn=$(cat /proc/sys/kernel/random/uuid)
     record checking-in "$turn"
 
