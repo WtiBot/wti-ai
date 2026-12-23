@@ -1,0 +1,152 @@
+#!/bin/bash
+# SPDX-License-Identifier: EPL-2.0
+# Test doubles, for the synthetic fixture only; never install as worker helpers.
+set -euo pipefail
+export PATH=/usr/bin:/bin LC_ALL=C
+umask 077
+d=$(cd -- "$(dirname -- "$0")" && pwd -P)
+revision=$(<"$d/revision")
+base_line='Worker w-demo turn'
+event() { printf '%s\n' "$1" >> "$d/events"; }
+lock() { exec 9>>"$d/host.lock"; flock -x 9; }
+snapshot() {
+    jq -c --arg turn "$1" --arg rev "$revision" --argjson now "$2" '
+      {version:1,workerId:"w-demo",runId:"run-demo",turnId:$turn,revision:$rev,checkedAt:$now}
+      + {assignments:[.assignments[]|select(.ownerId=="w-demo" and .questId=="q-demo")],
+         messages:[.messages[]|select(.recipientId=="w-demo")],
+         waitingOnMe:[.waitingOnMe[]|select(.ownerId=="w-demo" and .questId=="q-demo")]}
+    ' "$d/source"
+}
+host() {
+    local op=$1 turn=$4 now input checked canonical digest
+    [[ $2 == w-demo && $3 == run-demo && $5 == "$revision" && $turn =~ ^[a-f0-9-]{36}$ ]]
+    lock
+    case $op in
+        snapshot)
+            [[ $# == 5 && ! -e $d/admission ]]
+            snapshot "$turn" "$(date +%s)"
+            ;;
+        admit)
+            [[ $# == 6 && ! -e $d/admission ]]
+            input=$(cat)
+            checked=$(jq -er '.checkedAt|select(type=="number" and .==floor)' <<< "$input")
+            now=$(date +%s)
+            (( checked <= now && checked >= now-30 ))
+            canonical=$(snapshot "$turn" "$checked")
+            [[ $(jq -cS . <<< "$input") == "$(jq -cS . <<< "$canonical")" ]]
+            digest=$(printf '%s' "$input" | sha256sum)
+            [[ $digest == "$6  -" ]]
+            jq -nc --arg turn "$turn" --arg hash "$6" --argjson now "$now" \
+                '{turnId:$turn,snapshotSha256:$hash,status:"admitted",lastSeen:$now}' > "$d/next"
+            mv -- "$d/next" "$d/admission"
+            event admit
+            jq -nc --arg t "$turn" --arg rev "$revision" --arg hash "$6" \
+                '{admitted:true,workerId:"w-demo",runId:"run-demo",turnId:$t,revision:$rev,snapshotSha256:$hash}'
+            ;;
+        clock-out)
+            [[ $# == 6 ]]
+            jq -e --arg t "$turn" '.turnId==$t and .status=="admitted"' "$d/admission" >/dev/null
+            if [[ $6 != 0 || -e $d/capsule || ! -f $d/cleaned ]]; then
+                jq '.status="unresolved"' "$d/admission" > "$d/next"
+                mv -- "$d/next" "$d/admission"
+                event clock-out-refused
+                return 1
+            fi
+            jq '.status="closed"' "$d/admission" > "$d/next"
+            mv -- "$d/next" "$d/admission"
+            event clock-out
+            ;;
+        *) return 2 ;;
+    esac
+}
+runner() {
+    # The stand-in is a fixed jq filter which receives the validated snapshot only.
+    # The temporary capsule is a file lifecycle, not an OS isolation boundary.
+    mkdir -- "$d/capsule"
+    jq -e '
+      select(.workerId=="w-demo"
+          and (.assignments|map([.questId,.ownerId])) == [["q-demo","w-demo"]]
+          and (.messages|map([.id,.recipientId])) == [["m-demo","w-demo"]]
+          and (.waitingOnMe|map([.questId,.ownerId])) == [["q-demo","w-demo"]])
+      | {quest:.assignments[0].questId,inbox:.messages[0].id}
+    ' > "$d/capsule/result"
+    event worker
+    [[ $(<"$d/scenario") == success ]] || { event cleanup-unknown; return 74; }
+    rm -- "$d/capsule/result"
+    rmdir -- "$d/capsule"
+    [[ ! -e $d/capsule ]]
+    : > "$d/cleaned"
+    event cleanup-verified
+}
+reporter() {
+    local turn=$1 line replies
+    IFS= read -r line
+    # Existing main prints diagnostic observations on failures too; never append those.
+    [[ $line == "$base_line $turn: admitted; closed" ]] || return 0
+    replies=$(
+        jq -nc --arg t "$turn" --arg text "$line" '
+          {jsonrpc:"2.0",id:1,method:"initialize",params:{protocolVersion:"2025-06-18",capabilities:{},clientInfo:{name:"engineering-smoke",version:"1"}}},
+          {jsonrpc:"2.0",method:"notifications/initialized"},
+          {jsonrpc:"2.0",id:2,method:"tools/list"},
+          ({jsonrpc:"2.0",method:"tools/call",params:{name:"record_log_report",arguments:{operationId:$t,text:$text}}} as $call |
+             ($call+{id:3}),($call+{id:4}),($call+{id:5}|.params.arguments.text="different text"))
+        ' | "$d/mcp"
+    )
+    jq -se --arg t "$turn" '
+        (map(.id) == [1,2,3,4,5])
+        and .[0].result.protocolVersion == "2025-06-18"
+        and (.[1].result.tools|map(.name)) == ["record_log_report"]
+        and (.[2].result.content[0].text|fromjson|.operationId) == $t
+        and .[2].result == .[3].result
+        and .[4].result.isError == true
+    ' <<< "$replies" >/dev/null
+}
+mcp() {
+    local request id turn line value phase=init
+    while IFS= read -r request; do
+        case $(jq -er 'select(.jsonrpc=="2.0")|.method' <<< "$request") in
+            initialize)
+                [[ $phase == init ]]
+                jq -ec 'select(.params.protocolVersion=="2025-06-18") |
+                    {jsonrpc,id,result:{protocolVersion:"2025-06-18",capabilities:{tools:{}},serverInfo:{name:"synthetic-engineering-log",version:"1"}}}' <<< "$request"
+                phase=ready
+                ;;
+            notifications/initialized) [[ $phase == ready ]]; phase=tools ;;
+            tools/list)
+                [[ $phase == tools ]]
+                jq -c '{jsonrpc,id,result:{tools:[{name:"record_log_report",inputSchema:{type:"object",properties:{operationId:{type:"string"},text:{type:"string"}},required:["operationId","text"],additionalProperties:false}}]}}' <<< "$request"
+                ;;
+            tools/call)
+                [[ $phase == tools ]]
+                id=$(jq -cer '.id|select(type=="number")' <<< "$request")
+                turn=$(jq -er 'select(.params.name=="record_log_report")|.params.arguments.operationId' <<< "$request")
+                line=$(jq -er '.params.arguments.text|select(type=="string")' <<< "$request")
+                lock
+                if [[ $line != "$base_line $turn: admitted; closed" ]] ||
+                    ! jq -e --arg t "$turn" '.turnId==$t and .status=="closed"' "$d/admission" >/dev/null; then
+                    jq -nc --argjson id "$id" '{jsonrpc:"2.0",id:$id,result:{content:[{type:"text",text:"report refused"}],isError:true}}'
+                else
+                    value=$(jq -nc --arg t "$turn" --arg text "$line" \
+                        '{board:"synthetic-engineering",operationId:$t,text:$text}')
+                    if [[ -f $d/receipt ]]; then
+                        [[ $(<"$d/receipt") == "$value" ]]
+                    else
+                        printf '%s\n' "$value" > "$d/next"
+                        mv -- "$d/next" "$d/receipt"
+                        event append
+                    fi
+                    jq -nc --argjson id "$id" --arg text "$value" '{jsonrpc:"2.0",id:$id,result:{content:[{type:"text",text:$text}]}}'
+                fi
+                exec 9>&-
+                ;;
+            *) return 2 ;;
+        esac
+    done
+}
+case $0 in
+    */host) host "$@" ;;
+    */runner) runner "$@" ;;
+    */reporter) reporter "$@" ;;
+    */mcp) mcp "$@" ;;
+    *) exit 2 ;;
+esac

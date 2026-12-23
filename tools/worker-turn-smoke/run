@@ -1,0 +1,62 @@
+#!/bin/bash
+# SPDX-License-Identifier: EPL-2.0
+set -euo pipefail
+export PATH=/usr/bin:/bin LC_ALL=C
+umask 077
+[[ $# == 1 && $1 == --synthetic ]] || { echo 'usage: run --synthetic' >&2; exit 2; }
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+gate=$here/../worker-turn/check-in
+for cmd in jq flock timeout sha256sum mktemp; do command -v "$cmd" >/dev/null; done
+[[ -x $gate ]]
+scratch=$(mktemp -d /tmp/wti-engineering-smoke.XXXXXXXX)
+trap 'rm -rf -- "$scratch"' EXIT
+rev=9747af97e2ddeb6ed744a89a2fb637d89eafbe39
+turn1=00000000-0000-4000-8000-000000000001
+turn2=00000000-0000-4000-8000-000000000002
+
+prepare() {
+    local d=$scratch/$1 part
+    mkdir -- "$d"
+    for part in host runner reporter mcp; do
+        install -m 0700 -- "$here/fixture" "$d/$part"
+    done
+    printf '%s\n' "$rev" > "$d/revision"
+    printf '%s\n' "$1" > "$d/scenario"
+    cat > "$d/source" <<'JSON'
+{"assignments":[{"questId":"q-demo","ownerId":"w-demo","summary":"Record a synthetic Engineering check-in","state":"ready"},{"questId":"q-other","ownerId":"w-other","summary":"Foreign fixture, never deliver","state":"ready"}],"messages":[{"id":"m-demo","recipientId":"w-demo","body":"Confirm the synthetic stand-in ran"},{"id":"m-other","recipientId":"w-other","body":"Foreign fixture, never deliver"}],"waitingOnMe":[{"questId":"q-demo","ownerId":"w-demo","waitingAgentId":"w-other"},{"questId":"q-other","ownerId":"w-other","waitingAgentId":"w-demo"}]}
+JSON
+}
+attempt() {
+    local d=$scratch/$1 turn=$2
+    "$gate" "$d/host" "$d/runner" "$d/reporter" w-demo run-demo "$turn" "$rev" 30 15
+}
+
+prepare success
+attempt success "$turn1" 2>"$scratch/success/gate.log"
+d=$scratch/success
+! grep -qF "Turn observation was not confirmed" "$d/gate.log"
+[[ ! -e $d/capsule ]]
+jq -e --arg turn "$turn1" '
+    .board == "synthetic-engineering" and .operationId == $turn
+    and .text == "Worker w-demo turn \($turn): admitted; closed"
+' "$d/receipt" >/dev/null
+jq -e --arg turn "$turn1" '
+    .turnId == $turn and .status == "closed" and (.snapshotSha256|type) == "string"
+' "$d/admission" >/dev/null
+[[ $(<"$d/events") == $'admit\nworker\ncleanup-verified\nclock-out\nappend' ]]
+printf '%s\n' 'PASS scoped worker turn, verified cleanup before clock-out, one stdio append, idempotent replay, independent receipt readback'
+
+prepare unknown
+rc=0
+attempt unknown "$turn1" 2>"$scratch/unknown/first.log" || rc=$?
+[[ $rc == 75 ]]
+rc=0
+attempt unknown "$turn2" 2>"$scratch/unknown/second.log" || rc=$?
+[[ $rc == 75 ]]
+d=$scratch/unknown
+jq -e --arg turn "$turn1" '.turnId == $turn and .status == "unresolved"' "$d/admission" >/dev/null
+[[ -d $d/capsule && ! -e $d/receipt ]]
+[[ $(<"$d/events") == $'admit\nworker\ncleanup-unknown\nclock-out-refused' ]]
+grep -qF 'clock-out was not confirmed' "$d/first.log"
+grep -qF 'check-in unavailable' "$d/second.log"
+printf '%s\n' 'PASS cleanup unknown leaves first turn unresolved, no Log line, no readmission'
