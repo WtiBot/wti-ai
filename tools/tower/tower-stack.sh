@@ -5,6 +5,13 @@
 # DRAFT (Dooit, WATCHER-01 01.9 / WORKER-STATUS-01 01.8). Not run on the Tower yet.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# Bash reads BASH_ENV (and ENV in sh mode) before the first line runs, so run this only with a clean
+# environment: sudo already drops both (env_reset). If either is still set, stop rather than go on.
+if [[ -n ${BASH_ENV:-} || -n ${ENV:-} ]]; then
+    printf 'Stopped: BASH_ENV or ENV is set; run with a clean environment (plain sudo does this).\n' >&2
+    exit 1
+fi
+umask 022
 
 usage() {
     cat <<'HELP'
@@ -303,6 +310,7 @@ ci_key() {
             [[ ! -L $p ]] || die "$p is a symlink; review it by hand."
             [[ $(stat -c %u -- "$p") == "$cuid" ]] || die "$p is not owned by $ci_user; review it by hand."
             (( ( 8#$(stat -c %a -- "$p") & 8#022 ) == 0 )) || die "$p is writable by others; review it by hand."
+            [[ $(ls -ld -- "$p" | cut -c11) != + ]] || die "$p has an ACL; review it by hand."
         done
         [[ -d $home ]] || die "$home is missing or not a folder; review it by hand."
         [[ ! -e $ssh_dir || -d $ssh_dir ]] || die "$ssh_dir is not a folder; review it by hand."
@@ -496,7 +504,9 @@ metrics() {
             # Any existing entry, a dangling symlink included, stops the run. The file is created
             # exclusively (noclobber: O_EXCL), so it is ours once that succeeds.
             [[ ! -e $policy_rc && ! -L $policy_rc ]] || die "$policy_rc already exists; remove or review it first."
-            ( set -C; : > "$policy_rc" ) 2>/dev/null || die "$policy_rc could not be created exclusively; review it first."
+            # Created 0600 (umask 077), filled, and only then made executable, so it is never
+            # writable by anyone else, whatever umask the caller had.
+            ( umask 077; set -C; : > "$policy_rc" ) 2>/dev/null || die "$policy_rc could not be created exclusively; review it first."
             made_policy=1   # ours from here, so a partly written file is still removed on failure
             printf '#!/bin/sh\nexit 101\n' > "$policy_rc"; chmod 0755 "$policy_rc"
         fi

@@ -3,6 +3,13 @@
 set -euo pipefail
 # Root runs this: use the system PATH only, never the caller's.
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# Bash reads BASH_ENV (and ENV in sh mode) before the first line runs, so run this only with a clean
+# environment: sudo already drops both (env_reset). If either is still set, stop rather than go on.
+if [[ -n ${BASH_ENV:-} || -n ${ENV:-} ]]; then
+    printf 'Stopped: BASH_ENV or ENV is set; run with a clean environment (plain sudo does this).\n' >&2
+    exit 1
+fi
+umask 022
 
 usage() {
     cat <<'HELP'
