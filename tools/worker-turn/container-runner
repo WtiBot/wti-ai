@@ -30,7 +30,10 @@ run=$(jq -er '.runId' <<<"$snapshot") || exit 64
 # No colon in a worker id: it becomes a container name and part of colon-separated -v arguments.
 worker_id='^[a-z0-9][a-z0-9._-]{0,99}$'
 id='^[a-z0-9][a-z0-9._:-]{0,127}$'
-[[ "$worker" =~ $worker_id && "$run" =~ $id && "$turn" =~ ^[a-f0-9-]{36}$ ]] || exit 64
+# The turn must be a canonical UUID (as check-in requires), so the container name's 8-hex prefix
+# always matches the leftover-container filter below.
+uuid='^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+[[ "$worker" =~ $worker_id && "$run" =~ $id && "$turn" =~ $uuid ]] || exit 64
 
 # Quest binding: wtibot-launch wrote the requested quest for this run. Refuse the turn (65) unless
 # the admitted snapshot assigns that quest, and hand the worker only that quest and its waits.

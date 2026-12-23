@@ -194,10 +194,19 @@ class ContainerRunnerSpec extends Specification {
         true  || 74
     }
 
+    def 'a turn id that is not a canonical UUID is refused (64) and nothing starts'() {
+        when:
+        def result = finish(start(QUEST, '4100000-00000-4000-8000-000000000001'))
+
+        then:
+        result.code == 64
+        calls().isEmpty()
+    }
+
     private Map run() { finish(start()) }
 
-    private Process start(String assigned = QUEST) {
-        def snapshot = JsonOutput.toJson([version: 1, workerId: WORKER, runId: RUN, turnId: TURN, revision: 'c' * 40,
+    private Process start(String assigned = QUEST, String turn = TURN) {
+        def snapshot = JsonOutput.toJson([version: 1, workerId: WORKER, runId: RUN, turnId: turn, revision: 'c' * 40,
             checkedAt: 0, messages: [], assignments: [[questId: assigned, ownerId: WORKER, summary: 's', state: 'ready']],
             waitingOnMe: []])
         def process = new ProcessBuilder('/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', '/bin/bash', file('container-runner').path)
