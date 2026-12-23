@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+
+# Model only. A status is meaningful solely within a verified creation context.
+classify() {
+    case "$1" in
+        0) echo present; return 1 ;;
+        1) echo absent ;;
+        *) echo unknown; return 2 ;;
+    esac
+}
+
+cleanup_check() {
+    # No independent creation receipt or trusted engine binding in this fixture.
+    echo unknown
+    return 2
+}
+
+selftest() {
+    local code expected status actual rc id
+    printf -v id '%064d' 1
+    while read -r code expected status; do
+        rc=0
+        actual=$(classify "$code") || rc=$?
+        [[ $actual == "$expected" && $rc == "$status" ]] || exit 1
+    done <<'CASES'
+0 present 1
+1 absent 0
+125 unknown 2
+127 unknown 2
+2 unknown 2
+CASES
+    echo 'PASS cleanup status matrix (simulated)'
+
+    # A valid ID in another store returns 1 even while the original survives.
+    # Exercise the public command with that misleading ambient engine.
+    podman() { return 1; }
+    export -f podman
+    rc=0
+    actual=$(CONTAINER_CONNECTION=wrong-store bash ./gate cleanup-check "$id") || rc=$?
+    [[ $actual == unknown && $rc == 2 ]] || exit 1
+    echo 'PASS wrong-store absence rejected (simulated)'
+}
+
+offline() {
+    local seed groovy ivy item
+    [[ $1 == /* ]] || exit 2
+    seed=$(realpath -e -- "$1")
+    groovy=modules-2/files-2.1/org.apache.groovy/groovy/4.0.26/1031daf8a73986def8b43c9bbf5d67671eb26553/groovy-4.0.26.jar
+    ivy=modules-2/files-2.1/org.apache.ivy/ivy/2.5.3/163b4d6b330cd4590a05f3e97a6eb8bf5b54665e/ivy-2.5.3.jar
+    for item in "$groovy" "$ivy"; do
+        [[ -f "$seed/$item" && $(realpath -e "$seed/$item") == "$seed/$item" ]] || exit 1
+    done
+    [[ $(id -u) != 0 ]] || exit 1
+    # Mount only the two reviewed artifacts. Verify the mounted bytes inside.
+    timeout 60 env -i PATH=/usr/bin:/bin bwrap --unshare-user --uid 1001 --gid 1001 \
+        --unshare-pid --unshare-ipc --unshare-uts --hostname offline --new-session --die-with-parent \
+        --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/bin /bin \
+        --ro-bind /etc/java-21-openjdk /etc/java-21-openjdk --dev /dev --proc /proc --tmpfs /tmp \
+        --ro-bind "$seed/$groovy" "/seed/$groovy" --ro-bind "$seed/$ivy" "/seed/$ivy" \
+        --ro-bind "$PWD/fixture/control.groovy" /control.groovy \
+        --setenv HOME /tmp/home --setenv GRADLE_USER_HOME /tmp/gradle --setenv GRADLE_RO_DEP_CACHE /seed \
+        --remount-ro / --chdir /tmp -- unshare --map-user=1001 --map-group=1001 --net bash -euc '
+            [[ $(id -u) == 1001 ]]
+            grep -Eq "^CapEff:[[:space:]]+0+$" /proc/self/status
+            [[ $(cut -d: -f1 /proc/net/dev | tail -n +3 | xargs) == lo ]]
+            mkdir "$HOME" "$GRADLE_USER_HOME"
+            printf "%s  %s\n" \
+                ae3196ed31fa11e8506f9c40a6b34fdaff06a8eeda78a8a6ebaeb1a2a0ad35dc "$1" \
+                9502aa5aabf0b1484924a13ef4b5d24f121f7f91aab6768f11cc9d0906c0803b "$2" |
+                sha256sum --check --status
+            exec /usr/lib/jvm/java-21-openjdk-amd64/bin/java -Duser.home="$HOME" \
+                -cp "$1:$2" groovy.ui.GroovyMain /control.groovy
+        ' bash "/seed/$groovy" "/seed/$ivy"
+}
+
+case "${1:-}" in
+    selftest) selftest ;;
+    cleanup-check) cleanup_check "${2:-}" ;;
+    offline) offline "${2:?absolute trusted cache path required}" ;;
+    *) echo 'usage: gate selftest | cleanup-check FULL_ID | offline CACHE' >&2; exit 2 ;;
+esac
