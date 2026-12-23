@@ -77,6 +77,7 @@ for scenario in pass fail timeout nic digest; do
     case $scenario in
         pass) [[ $rc == 0 ]]; jq -e '.phase=="complete" and .guest_exit==0' "$dir/receipt.json" >/dev/null
             sed -n 's/^    content: //p' "$dir/user-data" | base64 -d | cmp -- "$here/offline-proof-guest.sh" -
+            grep -Fxq '  - [systemctl, mask, --now, serial-getty@ttyS0.service]' "$dir/user-data"
             grep -Fxq 'users: []' "$dir/user-data"; grep -Fxq 'ssh_pwauth: false' "$dir/user-data" ;;
         fail) [[ $rc == 1 ]]; jq -e '.phase=="packages" and .guest_exit==37' "$dir/receipt.json" >/dev/null ;;
         timeout) [[ $rc == 124 ]] ;;
@@ -89,6 +90,10 @@ done
 [[ $(sort -u "$work/retired" | wc -l) == 4 ]]
 if grep -Fxq "$old" "$work/retired"; then exit 1; fi
 echo 'PASS four exact fresh UUID retirements; unrelated fixture VM preserved'
+
+interactive_seed=$(bash "$here/tower-offline-boot.sh" --preview-seed)
+[[ $interactive_seed != *serial-getty* && $interactive_seed == *'name: trial'* ]]
+echo 'PASS interactive trial seed keeps its login console'
 
 mkdir -p "$work/media/fixture"
 ref="docker.io/library/gradle@sha256:$(printf '%064d' 1)"

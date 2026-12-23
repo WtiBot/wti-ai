@@ -56,6 +56,8 @@ The helper prints a fresh proof UUID and storage directory. No guest login is re
 
 Noble APT with `--no-download` needs its archive cache populated before handing files to dpkg. The guest copies only the verified ISO packages to a fresh private cache and uses empty local source and index directories. To retry a `packages` failure, run the updated helper on a fresh UUID with the same verified ISO. Earlier trial diagnostics stay in their own directory. On Noble, `bash tools/tower/ci/test-offline-apt.sh` exercises this path as an ordinary user using two synthetic packages, a local file index, and fake dpkg. The regression needs `dpkg-dev`.
 
+The noninteractive seed masks and stops the ttyS0 login service before the proof. The guest mirrors standard output and errors to its root-only `/var/log/tower-offline-proof.log`, saves the result there, and opens ttyS0 afresh for the final marker. A missing host receipt remains a timeout. The guest log in the retained overlay is diagnostic evidence.
+
 Require host exit zero, a JSON receipt with the printed UUID, expected ISO digest, `result=pass`, `phase=complete` and `guest_exit=0`, followed by confirmation that the proof VM is absent. Guest failure records its phase. A missing valid serial result returns 124 after the configured receipt wait. Download and seed preparation precede that wait. A host-side setup failure can stop before a guest receipt exists. The helper retains the overlay and logs for inspection.
 
 ```bash

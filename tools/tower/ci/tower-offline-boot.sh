@@ -173,6 +173,7 @@ package_upgrade: false
 growpart: {mode: auto, devices: ['/']}
 resize_rootfs: true
 bootcmd:
+  - [systemctl, mask, --now, serial-getty@ttyS0.service]
   - [systemctl, mask, --now, ssh.service, ssh.socket]
 write_files:
   - path: /usr/local/libexec/tower-proof

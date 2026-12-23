@@ -59,25 +59,51 @@ install_packages() {
             fail "Unexpected installed package: $package"
     done < "$media/packages.tsv"
 }
+finish_proof() {
+    local rc=$1 serial=$2 log=$3 verdict=fail marker
+    if [[ -n ${mirror_pid:-} ]]; then
+        # Release the pipe and drain both outputs before the host sees the final line.
+        exec >/dev/null 2>&1
+        wait "$mirror_pid" || printf 'Proof output mirror reported an I/O error.\n' >> "$log" || :
+    fi
+    if (( rc == 0 )); then
+        if [[ $phase == complete ]]; then verdict=pass; else rc=1; fi
+    fi
+    printf -v marker 'TOWER_PROOF_V1 %s %s %s %s %s' "$uuid" "$sha" "$verdict" "$phase" "$rc"
+    # Keep the guest copy durable before a successful host receipt stops this VM.
+    if ! printf '\n%s\n' "$marker" >> "$log" || ! sync -f "$log"; then
+        rc=1
+        marker="TOWER_PROOF_V1 $uuid $sha fail logging 1"
+    fi
+    # A tty hangup invalidates existing descriptors. Open the serial device anew.
+    if [[ ! -c $serial ]] || ! printf '\n%s\n' "$marker" > "$serial"; then
+        printf 'Final serial delivery failed.\n' >> "$log" && sync -f "$log"
+        return 1
+    fi
+    return "$rc"
+}
 [[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 if [[ ${1:-} == --worker ]]; then worker_build /opt/tower-proof-inputs; exit; fi
 
 [[ $# == 2 && $1 =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ && $2 =~ ^[a-f0-9]{64}$ ]] || exit 2
 uuid=$1 sha=$2
 [[ $EUID == 0 && $(systemd-detect-virt --vm) =~ ^(kvm|qemu)$ ]] || fail 'Expected a disposable QEMU guest'
-exec >/dev/ttyS0 2>&1
 phase=identity
-receipt() {
-    local rc=$? verdict=fail
-    trap - EXIT
-    if (( rc == 0 )) && [[ $phase == complete ]]; then verdict=pass; fi
-    printf '\nTOWER_PROOF_V1 %s %s %s %s %s\n' "$uuid" "$sha" "$verdict" "$phase" "$rc"
-}
-trap receipt EXIT
+guest_log=/var/log/tower-offline-proof.log
+mirror_pid=
+trap 'rc=$?; trap - EXIT; finish_proof "$rc" /dev/ttyS0 "$guest_log"; exit $?' EXIT
+: > "$guest_log"
+[[ -c /dev/ttyS0 ]] || fail 'Missing proof serial device'
+exec > >(tee --output-error=warn -a "$guest_log" /dev/ttyS0 >/dev/null 2>>"$guest_log") 2>&1
+mirror_pid=$!
 [[ $(< /var/lib/cloud/data/instance-id) == "iid-$uuid" ]] || fail 'Wrong NoCloud instance'
 . /etc/os-release
 [[ $ID == ubuntu && $VERSION_CODENAME == noble && $(dpkg --print-architecture) == amd64 ]]
 only_lo || fail 'Guest has a NIC'
+phase=serial
+getty='serial-getty@ttyS0.service'
+[[ $(systemctl show -p LoadState --value "$getty") == masked &&
+   $(systemctl show -p ActiveState --value "$getty") == inactive ]] || fail 'Proof serial getty is not masked and inactive'
 phase=media
 dev=$(blkid -L TOWER_STAGE)
 [[ -b $dev && $(blockdev --getro "$dev") == 1 ]]
