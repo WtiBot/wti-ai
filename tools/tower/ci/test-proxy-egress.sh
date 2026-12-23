@@ -3,10 +3,12 @@
 # Run from its console. The controller namespace and both peer links are synthetic.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
-if [[ $# == 0 ]]; then
-    exec unshare --mount --propagation private --net --ipc --pid --fork --mount-proc -- bash "$0" --isolated "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/mnt)"
+if [[ $# == 0 || ( $# == 1 && ( $1 == --routed || $1 == --masquerade ) ) ]]; then
+    exec unshare --mount --propagation private --net --ipc --pid --fork --mount-proc -- bash "$0" --isolated "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/mnt)" "${1:---direct}"
 fi
-[[ $# == 3 && $1 == --isolated && $EUID == 0 && $(readlink /proc/self/ns/net) != "$2" && $(readlink /proc/self/ns/mnt) != "$3" ]]
+[[ $# == 4 && $1 == --isolated && $EUID == 0 && $(readlink /proc/self/ns/net) != "$2" && $(readlink /proc/self/ns/mnt) != "$3" ]]
+mode=$4
+[[ $mode == --direct || $mode == --routed || $mode == --masquerade ]]
 [[ $(ip -o link show | wc -l) == 1 && $(ip -o link show lo) ]]
 ip link set lo up
 mount --make-rprivate /
@@ -37,7 +39,13 @@ blob fixtureonly.blob.core.windows.net 11.22.33.15
 PINS
 echo 11.22.33.99/32 > site
 g=10.44.55.1 p=10.44.55.2 port=3128 tag=aabbccdd
-"$here/proxy-link.sh" cfg "$tag" "$g" "$p" "$port" peer uplink pins site job
+if [[ $mode == --direct ]]; then
+    "$here/proxy-link.sh" cfg "$tag" "$g" "$p" "$port" peer uplink pins site job
+else
+    sed -i '/^control /d; /^blob /d' pins
+    "$here/routed-tap.sh" cfg "$tag" "$g" "$p" "$port" peer uplink pins site outside 10.50.0.2 "${mode#--}"
+    source "$here/test-routed-tap.inc"
+fi
 chmod 0755 cfg
 chmod 0644 "cfg/tower-$tag.hosts"
 for ns in guest proxy origin; do ip netns add "$ns"; ip -n "$ns" link set lo up; done
@@ -54,19 +62,25 @@ ip -n proxy link set peer address 02:02:aa:bb:cc:dd
 ip netns exec guest bash cfg/guest-address.sh guest0
 ip netns exec proxy bash cfg/proxy-address.sh peer
 nft -f cfg/link.nft
-ip -n proxy link add uplink type veth peer name source netns origin
-ip -n proxy addr add 11.22.33.1/24 dev uplink
-ip -n proxy link set uplink up
-ip -n origin link set source up
-ip -n origin addr add 11.22.33.2/24 dev source
+if [[ $mode == --direct ]]; then
+    ip -n proxy link add uplink type veth peer name source netns origin
+    ip -n proxy addr add 11.22.33.1/24 dev uplink
+    ip -n proxy link set uplink up
+    ip -n origin link set source up
+    ip -n origin addr add 11.22.33.2/24 dev source
+else
+    routed_setup
+fi
 blocked=(11.22.33.99 11.22.33.98 10.88.0.7 100.64.8.9 169.254.169.254)
 while read -r _ _ addr; do ip -n origin addr add "$addr/32" dev lo; done < pins
 for addr in "${blocked[@]}"; do
     ip -n origin addr add "$addr/32" dev lo
-    ip -n proxy route replace "$addr/32" via 11.22.33.2 dev uplink
+    if [[ $mode == --direct ]]; then ip -n proxy route replace "$addr/32" via 11.22.33.2 dev uplink; fi
 done
-ip -n proxy addr add fd42::1/64 dev uplink nodad
-ip -n origin addr add fd42::2/64 dev source nodad
+if [[ $mode == --direct ]]; then
+    ip -n proxy addr add fd42::1/64 dev uplink nodad
+    ip -n origin addr add fd42::2/64 dev source nodad
+fi
 mkdir web
 echo SYNTHETIC-ORIGIN > web/ok
 ip netns exec origin busybox httpd -f -p 443 -h "$st/web" &
@@ -76,13 +90,17 @@ pids+=("$!")
 # Ensure the fixture destinations really have a service before enforcing policy.
 curl_cmd=(curl -q --max-time 3 --connect-timeout 1 --silent --show-error)
 sleep 0.3
-[[ $(ip netns exec proxy "${curl_cmd[@]}" --noproxy '*' 'http://11.22.33.10:53/ok') == SYNTHETIC-ORIGIN ]]
-for addr in "${blocked[@]}"; do
-    got=$(ip netns exec proxy "${curl_cmd[@]}" --noproxy '*' "http://$addr:443/ok")
+if [[ $mode == --direct ]]; then
+    [[ $(ip netns exec proxy "${curl_cmd[@]}" --noproxy '*' 'http://11.22.33.10:53/ok') == SYNTHETIC-ORIGIN ]]
+    for addr in "${blocked[@]}"; do
+        got=$(ip netns exec proxy "${curl_cmd[@]}" --noproxy '*' "http://$addr:443/ok")
+        [[ $got == SYNTHETIC-ORIGIN ]]
+    done
+    got=$(ip netns exec proxy "${curl_cmd[@]}" --noproxy '*' 'http://[fd42::2]:443/ok')
     [[ $got == SYNTHETIC-ORIGIN ]]
-done
-got=$(ip netns exec proxy "${curl_cmd[@]}" --noproxy '*' 'http://[fd42::2]:443/ok')
-[[ $got == SYNTHETIC-ORIGIN ]]
+else
+    routed_verify
+fi
 ip netns exec proxy nft -f cfg/proxy.nft
 # Replace the hosts-file pathname only. All ACLs/addresses/ports are the renderer's.
 sed "s@^hosts_file .*@hosts_file $st/cfg/tower-$tag.hosts@" cfg/squid.conf > squid.conf
@@ -158,3 +176,11 @@ ip netns exec proxy bash -c 'echo query >/dev/udp/11.22.33.10/53' || :
 (( $(drops) > before ))
 nft list chain bridge trial_$tag forward | grep -Eq 'counter packets [1-9][0-9]* bytes [0-9]+ drop'
 echo 'PASS direct guest TCP, proxy site/LAN/tailnet/metadata/unapproved IPv4, IPv6 and DNS denied'
+
+if [[ $mode != --direct ]]; then
+    # A cleartext HTTP fixture on port 443 cannot produce a successful TLS receipt.
+    if ip netns exec guest bash cfg/probe-fixed.sh --probe >report 2>&1; then exit 1; fi
+    grep -Fxq 'FAIL transport github.com' report
+    routed_retire
+    probe_contract
+fi

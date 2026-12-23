@@ -38,3 +38,19 @@ shopt -s nullglob
 leftovers=(.tower-link.*)
 (( ${#leftovers[@]} == 0 ))
 echo 'PASS four-host probe and six-role job render, no partial directories'
+render_tap() {
+    "$ci/routed-tap.sh" "$1" aabbccdd 10.44.55.1 10.44.55.2 3128 peer up "$2" site "$3" "$4" "$5"
+}
+render_tap routed fixed outside 10.50.0.2 routed
+cmp fixed routed/reviewed-hosts.txt
+bash -n routed/probe-fixed.sh
+if bash routed/probe-fixed.sh >/dev/null 2>&1; then exit 1; fi
+for args in 'supplied outside 10.50.0.2 routed' 'fixed tuaabbccdd 10.50.0.2 routed' \
+    'fixed outside 10.50.0.2 auto' 'fixed outside 10.44.55.1 masquerade'; do
+    read -r -a fields <<< "$args"
+    if render_tap rejected "${fields[@]}" >/dev/null 2>&1; then exit 1; fi
+    [[ ! -e rejected ]]
+done
+leftovers=(.tower-tap.*)
+(( ${#leftovers[@]} == 0 ))
+echo 'PASS routed renderer input refusal, probe requires opt-in, no partial directories'

@@ -120,3 +120,5 @@ cat "$NEW_DIR/reviewed-hosts.txt"
 4. **One trusted job only.** Recheck the private repo, full SHA, checkout blob, workflows eligible to run, exclusive writers, job-scoped `contents: read`, no secrets/OIDC, and `persist-credentials: false`. CONNECT permits an encrypted tunnel to a shared endpoint, not per-repo or per-path enforcement; a shared CDN IP or approved GitHub host can serve other tenants. If that residual risk is unacceptable, stop. The owner handles any later JIT enrollment separately. Require actual source checkout, offline build, log delivery, runner retirement and external containment receipts before claiming success. [GitHub proxy settings](https://docs.github.com/en/actions/how-tos/manage-runners/use-proxy-servers)
 
 Retire the disposable guests and remove only the identified transient trial network and controller bridge table. Verify the original network, guests and listeners against their recorded inventory.
+
+For the independent host filter candidate, review [the four-host routed-tap procedure](ROUTED-TAP.md).
