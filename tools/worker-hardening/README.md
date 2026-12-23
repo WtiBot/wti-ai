@@ -34,12 +34,17 @@ A timeout or missing prerequisite fails the check. A resolver miss alone
 would not prove isolation. This tests a fixed fixture only. It does not
 execute arbitrary builds or demonstrate Gradle metadata reuse.
 
-The cleanup command is read-only. Run it with local rootless Podman under
-the owning worker account after targeted removal, using the full ID recorded
-at creation. Only exists status 1 passes (absent). Status 0 means present
-(gate exit 1). All other statuses including storage failure 125, missing
-runtime and invalid ID mean unknown (gate exit 2). Quarantine on either
-failure. Never prune or infer absence from text. Selftest simulates statuses.
+The standalone cleanup-check always prints unknown and exits 2. It cannot
+certify production cleanup and never calls Podman. A container can be absent
+in another store while still running in its original one. Selftest models
+status codes separately and checks this wrong-store case through the CLI.
+
+Before enabling cleanup verification, the trusted launcher must record the
+full container ID, local engine identity, owning UID and store identity in
+a protected creation receipt. Independently verify all fields against the
+actual local runtime and pin that context throughout the query. Reject
+ambient connection overrides. Missing evidence, mismatches and storage
+errors must return unknown and quarantine the job. Never prune.
 
 ## Before production
 

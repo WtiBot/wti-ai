@@ -2,8 +2,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
 
-# Podman container exists returns 1 only for absence. Keep any other
-# runtime/storage failure distinct from a surviving container.
+# Model only. A status is meaningful solely within a verified creation context.
 classify() {
     case "$1" in
         0) echo present; return 1 ;;
@@ -13,19 +12,17 @@ classify() {
 }
 
 cleanup_check() {
-    local rc=0
-    [[ $1 =~ ^[0-9a-f]{64}$ ]] || { echo unknown; return 2; }
-    podman container exists "$1" >/dev/null 2>&1 || rc=$?
-    classify "$rc"
+    # No independent creation receipt or trusted engine binding in this fixture.
+    echo unknown
+    return 2
 }
 
 selftest() {
     local code expected status actual rc id
     printf -v id '%064d' 1
-    podman() { [[ $* == "container exists $id" ]] || return 125; return "$code"; }
     while read -r code expected status; do
         rc=0
-        actual=$(cleanup_check "$id") || rc=$?
+        actual=$(classify "$code") || rc=$?
         [[ $actual == "$expected" && $rc == "$status" ]] || exit 1
     done <<'CASES'
 0 present 1
@@ -35,6 +32,15 @@ selftest() {
 2 unknown 2
 CASES
     echo 'PASS cleanup status matrix (simulated)'
+
+    # A valid ID in another store returns 1 even while the original survives.
+    # Exercise the public command with that misleading ambient engine.
+    podman() { return 1; }
+    export -f podman
+    rc=0
+    actual=$(CONTAINER_CONNECTION=wrong-store bash ./gate cleanup-check "$id") || rc=$?
+    [[ $actual == unknown && $rc == 2 ]] || exit 1
+    echo 'PASS wrong-store absence rejected (simulated)'
 }
 
 offline() {
