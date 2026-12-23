@@ -53,6 +53,9 @@ declare -A seen=() present=() approved_ip=()
 label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
 while IFS=$' \t' read -r role host addr extra || [[ -n $role ]]; do
     [[ -n $role && -n $host && -n $addr && -z $extra && ${#host} -le 253 ]] || fail 'Expected role, exact hostname and IPv4 on each line.'
+    if [[ $mode == probe && ( $role == control || $role == blob ) ]]; then
+        fail "Role $role is excluded from the four-host probe."
+    fi
     case "$role" in
         checkout) [[ $host == github.com ]] ;;
         api) [[ $host == api.github.com ]] ;;
