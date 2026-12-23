@@ -36,6 +36,13 @@ case "$1" in
     printf '%s %s\n' "$4" "$6" >> "$d/closed"
     # slow-close: hold the reply after recording clock-out, so a test can signal the gate here.
     if [[ -e "$d/slow-close" ]]; then sleep 1; fi
+    # close-receipt: reply with a clock-out receipt. The marker's content is a jq filter applied to
+    # the correctly bound receipt (empty = unchanged), so a test can mis-bind or refuse it.
+    if [[ -e "$d/close-receipt" ]]; then
+        filter=$(cat "$d/close-receipt")
+        jq -n --arg w "$2" --arg r "$3" --arg t "$4" --arg rev "$5" --argjson rc "$6" \
+            '{workerId:$w,runId:$r,turnId:$t,revision:$rev,exitCode:$rc,closed:true}' | jq -c "${filter:-.}"
+    fi
     ;;
   *) exit 2;;
 esac

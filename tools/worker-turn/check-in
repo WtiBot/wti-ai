@@ -7,9 +7,14 @@ export PATH=/usr/bin:/bin LC_ALL=C
 
 bad_configuration() { printf "%s\n" "Invalid trusted worker-turn configuration." >&2; exit 2; }
 usage() {
-    printf '%s\n' 'Usage: check-in HOST RUNNER REPORTER|- WORKER RUN TURN REVISION MAX_AGE_SECONDS TURN_SECONDS'
+    printf '%s\n' 'Usage: check-in [--require-clock-out-receipt] HOST RUNNER REPORTER|- WORKER RUN TURN REVISION MAX_AGE_SECONDS TURN_SECONDS'
 }
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
+# Opt-in, default off (credential-free rehearsal): accept clock-out only with a receipt bound to this
+# worker, run, turn, revision and exit status. Without it, clock-out is confirmed by the host's exit
+# status alone, as existing host adapters expect.
+strict_clock_out=0
+if [[ $# == 10 && $1 == --require-clock-out-receipt ]]; then strict_clock_out=1; shift; fi
 if (( $# != 9 )); then usage >&2; exit 2; fi
 host=$1 runner=$2 reporter=$3 worker=$4 run=$5 turn=$6 revision=$7 max_age=$8 turn_seconds=$9
 
@@ -230,7 +235,27 @@ ran_cancelled=$cancelled   # a signal during clock-out below doesn't change how 
 # it; the rc says which) but its clock-out wasn't confirmed, so the launcher can tell it apart from a
 # turn that was refused before admission.
 # Exit 78 is 76 plus 74: clock-out unconfirmed AND the container not confirmed gone.
-if ! call_host clock-out "$worker" "$run" "$turn" "$revision" "$rc" >/dev/null; then
+# With --require-clock-out-receipt, a successful host command is not enough: its reply must be one
+# object naming this exact turn and exit status with "closed": true. A missing, oversized, foreign
+# or refusing receipt is unresolved (76/78), never a confirmed completion.
+clock_out_receipt_ok() {
+    jq -se --arg w "$worker" --arg r "$run" --arg t "$turn" --arg rev "$revision" --argjson rc "$rc" '
+        length == 1 and (.[0] | type == "object"
+        and keys == ["closed","exitCode","revision","runId","turnId","workerId"]
+        and .closed == true and .workerId == $w and .runId == $r and .turnId == $t
+        and .revision == $rev and .exitCode == $rc)
+    ' <<<"$clock_out_receipt" >/dev/null 2>&1
+}
+clock_out_confirmed() {
+    if (( ! strict_clock_out )); then
+        call_host clock-out "$worker" "$run" "$turn" "$revision" "$rc" >/dev/null
+        return
+    fi
+    clock_out_receipt=
+    clock_out_receipt=$(call_host clock-out "$worker" "$run" "$turn" "$revision" "$rc" | head -c 4097) \
+        && (( ${#clock_out_receipt} <= 4096 )) && clock_out_receipt_ok
+}
+if ! clock_out_confirmed; then
     observation "blocked: admitted turn ended (exit $rc) but clock-out was not confirmed"
     if (( rc == 74 )); then exit 78; fi
     exit 76

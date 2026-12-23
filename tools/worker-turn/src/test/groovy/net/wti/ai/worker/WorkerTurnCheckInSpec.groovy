@@ -234,6 +234,61 @@ class WorkerTurnCheckInSpec extends Specification {
         lines('observed').size() == 1
     }
 
+    def 'clock-out receipt #receipt (strict: #strict) exits #code and is confirmed: #confirmed'() {
+        given:
+        snapshot(TURN_A, REV_A, 'quest-new', 'message')
+        if (bind != null) file('close-receipt').text = bind
+        if (runner) file('exit-code').text = runner
+
+        when:
+        def result = launch(TURN_A, REV_A, 'observer', '5', strict ? ['--require-clock-out-receipt'] : [])
+
+        then: 'the host recorded clock-out every time; only a bound receipt (or legacy mode) confirms it'
+        result.code == code
+        lines('admitted') == ["$TURN_A $REV_A"]
+        lines('delivered').size() == 1
+        lines('closed') == ["$TURN_A ${runner ?: '0'}"]
+        result.output.contains(says)
+        confirmed == !result.output.contains('clock-out was not confirmed')
+        confirmed || !result.output.contains('admitted; closed')
+        lines('observed').size() == 1
+
+        where:
+        receipt                    | strict | bind                         | runner || code | confirmed | says
+        'bound'                    | true   | ''                           | null   || 0    | true      | 'admitted; closed'
+        'bound, runner 74'         | true   | ''                           | '74'   || 74   | true      | 'stopped (exit 74)'
+        'missing'                  | true   | null                         | null   || 76   | false     | '(exit 0) but clock-out'
+        'for another turn'         | true   | ".turnId = \"$TURN_B\""      | null   || 76   | false     | '(exit 0) but clock-out'
+        'for another worker'       | true   | '.workerId = "worker-other"' | null   || 76   | false     | '(exit 0) but clock-out'
+        'for another run'          | true   | '.runId = "run-other"'       | null   || 76   | false     | '(exit 0) but clock-out'
+        'for another revision'     | true   | ".revision = \"$REV_B\""     | null   || 76   | false     | '(exit 0) but clock-out'
+        'with another exit status' | true   | '.exitCode = 0'              | '74'   || 78   | false     | '(exit 74) but clock-out'
+        'with a string exit'       | true   | '.exitCode = "0"'            | null   || 76   | false     | '(exit 0) but clock-out'
+        'refusing closure'         | true   | '.closed = false'            | null   || 76   | false     | '(exit 0) but clock-out'
+        'with an extra key'        | true   | '. + {extra: 1}'             | null   || 76   | false     | '(exit 0) but clock-out'
+        'repeated'                 | true   | '., .'                       | null   || 76   | false     | '(exit 0) but clock-out'
+        'missing (legacy)'         | false  | null                         | null   || 0    | true      | 'admitted; closed'
+        'mis-bound (legacy)'       | false  | ".turnId = \"$TURN_B\""      | null   || 0    | true      | 'admitted; closed'
+    }
+
+    def 'an unknown or repeated option (#flags) is a usage error before anything runs'() {
+        given:
+        snapshot(TURN_A, REV_A, 'quest-new', 'message')
+
+        when:
+        def result = launch(TURN_A, REV_A, 'observer', '5', flags)
+
+        then:
+        result.code == 2
+        result.output.contains('Usage: check-in')
+        !file('admitted').exists()
+        !file('delivered').exists()
+        !file('closed').exists()
+
+        where:
+        flags << [['--require-clock-out'], ['--require-clock-out-receipt', '--require-clock-out-receipt']]
+    }
+
     @Requires({ System.getenv('WTI_TEST_LOG_MCP') })
     def 'one short observation per A, B and blocked attempt through the actual local MCP reporter and a fake HTTPS transport'() {
         given:
@@ -271,10 +326,11 @@ class WorkerTurnCheckInSpec extends Specification {
      * Runs one gate turn. File descriptor 3 is opened on {@code do-not-inherit} first, so the runner
      * can prove the gate closed it. HOST_FIXTURE_SECRET stands in for host-only environment.
      */
-    private Map launch(String turn, String revision, String observer = 'observer', String limit = '5') {
+    private Map launch(String turn, String revision, String observer = 'observer', String limit = '5',
+                       List<String> flags = []) {
         def source = file('check-in').path
         def command = ['/bin/bash', '-c', 'exec 3<"$1"; shift; exec "$@"', 'fixture', file('do-not-inherit').path,
-                       source, file('host').path, file('runner').path, file(observer).path,
+                       source] + flags + [file('host').path, file('runner').path, file(observer).path,
                        WORKER, RUN, turn, revision, '30', limit]
         def start = new ProcessBuilder(command).redirectErrorStream(true)
         start.environment().put('HOST_FIXTURE_SECRET', 'fixture-only secret')
