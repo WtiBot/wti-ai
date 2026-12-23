@@ -103,22 +103,32 @@ done
 # --- One launch per agent --------------------------------------------------------------------
 # Hold an exclusive lock for the whole launch, so two launches of the same agent can't run turns
 # side by side or overwrite each other's registrar record.
-mkdir -p -- "$state/registrar" "$state/runs"
-# The lock file is opened for append, so it is never truncated, and a symlink (dangling or not) or
-# anything but a regular file there stops the launch: opening must never follow a link onto the
-# registrar record or another file and erase evidence the checks below depend on.
-lockfile="$state/registrar/$agent.lock"
-[[ ! -L "$lockfile" && ( ! -e "$lockfile" || -f "$lockfile" ) ]] ||
-    die "lock $lockfile is a symlink or not a regular file; review it by hand" 79
-exec {lock}>>"$lockfile"
+# The lock is a root-owned file the operator made for this agent in the root-owned locks folder, so
+# wti-bot can't replace it with a link or swap the folder; it is opened read-only (flock works on a
+# read descriptor), so opening it can never truncate or follow anything onto the registrar record.
+lockfile="$state/locks/$agent.launch.lock"
+protected_file "$lockfile" ||
+    die "agent lock $lockfile must be a root-owned file in root-owned folders; see README \"Prepare a worker\"" 64
+exec {lock}<"$lockfile"
 flock -n "$lock" || die "agent $agent is already running; see $state/registrar/$agent.json" 73
+# The registrar and runs folders are the operator's (never created here): real folders owned by this
+# account and writable by nobody else, inside root-owned parents, so neither can be a link.
+state_dir() {
+    [[ -d $1 && ! -L $1 && $(stat -c %u -- "$1") == "$(id -u)" ]] &&
+        (( (8#$(stat -c %a -- "$1") & 022) == 0 )) && protected_parents "$1"
+}
+for dir in "$state/registrar" "$state/runs"; do
+    state_dir "$dir" || die "state folder $dir is missing or unsafe; see README \"Install\"" 64
+done
 
 # --- Run identity and quest binding ----------------------------------------------------------
 # The run ID is unique per launch (time plus random suffix). The requested quest is written to a
 # binding file keyed by run ID; container-runner reads it and refuses any turn whose admitted
 # snapshot doesn't assign this quest, then hands the worker only this quest.
 run="$agent-$(date -u +%Y%m%dt%H%M%Sz)-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
-printf '%s\n' "$quest" >"$state/runs/$run.quest"
+# noclobber: the binding is created fresh (O_EXCL), never written through an existing file or link.
+( set -C; printf '%s\n' "$quest" >"$state/runs/$run.quest" ) 2>/dev/null ||
+    die "could not create the quest binding for run $run" 64
 chmod 644 -- "$state/runs/$run.quest"
 
 # --- Registrar record ------------------------------------------------------------------------
@@ -254,6 +264,13 @@ for (( n = 1; n <= max_turns; n++ )); do
         124) result='turn hit TURN_SECONDS' ;;
         *)   result="turn exited $rc" ;;
     esac
+    # A turn whose admission, clock-out or container stop is uncertain (or that was interrupted) is
+    # recorded as unresolved right away, so the next launch refuses (79) until it is reconciled.
+    if (( interrupted )) || [[ $rc =~ ^(74|76|77|78)$ ]]; then
+        detail=$result; (( interrupted == 0 )) || detail="launcher interrupted; $result"
+        unresolved=$(jq -cn --arg r "$run" --arg t "$turn" --arg d "$detail" \
+            --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{runId:$r, turn:$t, state:"blocked", detail:$d, updatedAt:$at}')
+    fi
     if (( interrupted )); then record stopped "$turn" "launcher interrupted; $result"; exit 130; fi
     case $rc in
         0)        record working "$turn" "$result" ;;

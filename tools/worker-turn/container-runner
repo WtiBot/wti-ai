@@ -102,9 +102,11 @@ runtime="$root/usr/bin/podman"
 # has ended, so two runner invocations (with or without the launcher) can't both pass the check and
 # start containers sharing the read-write workspace. A container left over from an earlier turn
 # also refuses (73).
-runner_lockfile="$root/var/lib/wtibot/runs/$worker.runner.lock"
-[[ ! -L "$runner_lockfile" && ( ! -e "$runner_lockfile" || -f "$runner_lockfile" ) ]] || exit 64
-exec {runner_lock}>>"$runner_lockfile" || exit 64
+# The lock is a root-owned file the operator made in the root-owned locks folder (README "Prepare a
+# worker"), opened read-only, so wti-bot can't swap it for a link or a second lock file.
+runner_lockfile="$root/var/lib/wtibot/locks/$worker.runner.lock"
+protected_file "$runner_lockfile" || exit 64
+exec {runner_lock}<"$runner_lockfile" || exit 64
 flock -n "$runner_lock" || exit 73
 name="wtibot-$worker-${turn:0:8}"
 

@@ -33,7 +33,9 @@ class ContainerRunnerSpec extends Specification {
         assert copy != source
         file('container-runner').text = copy
         mode('container-runner', 'rwx------')
-        dirs 'root/etc/wtibot/workers', 'root/var/lib/wtibot/runs', 'root/usr/bin', 'root/podman-state'
+        dirs 'root/etc/wtibot/workers', 'root/var/lib/wtibot/runs', 'root/var/lib/wtibot/locks', 'root/usr/bin', 'root/podman-state'
+        file("root/var/lib/wtibot/locks/${WORKER}.runner.lock").text = ''
+        mode("root/var/lib/wtibot/locks/${WORKER}.runner.lock", 'rw-r--r--')
         file("root/etc/wtibot/workers/${WORKER}.conf").text = 'IMAGE=registry.example/worker@sha256:' + ('a' * 64) + '\n'
         mode("root/etc/wtibot/workers/${WORKER}.conf", 'rw-r--r--')
         file("root/var/lib/wtibot/runs/${RUN}.quest").text = QUEST + '\n'
@@ -129,7 +131,8 @@ class ContainerRunnerSpec extends Specification {
     def 'a symlinked runner lock refuses (64) and its target is untouched'() {
         given:
         file('target').text = 'evidence\n'
-        Files.createSymbolicLink(file("root/var/lib/wtibot/runs/${WORKER}.runner.lock").toPath(), file('target').toPath())
+        file("root/var/lib/wtibot/locks/${WORKER}.runner.lock").delete()
+        Files.createSymbolicLink(file("root/var/lib/wtibot/locks/${WORKER}.runner.lock").toPath(), file('target').toPath())
 
         when:
         def result = run()
@@ -150,11 +153,21 @@ class ContainerRunnerSpec extends Specification {
         result.code == 70
     }
 
+    def 'a snapshot that does not assign the run\'s quest is refused (65) and nothing starts'() {
+        when:
+        def result = finish(start('quest-other'))
+
+        then:
+        result.code == 65
+        !calls().any { it.startsWith('run ') }
+        containers().isEmpty()
+    }
+
     private Map run() { finish(start()) }
 
-    private Process start() {
+    private Process start(String assigned = QUEST) {
         def snapshot = JsonOutput.toJson([version: 1, workerId: WORKER, runId: RUN, turnId: TURN, revision: 'c' * 40,
-            checkedAt: 0, messages: [], assignments: [[questId: QUEST, ownerId: WORKER, summary: 's', state: 'ready']],
+            checkedAt: 0, messages: [], assignments: [[questId: assigned, ownerId: WORKER, summary: 's', state: 'ready']],
             waitingOnMe: []])
         def process = new ProcessBuilder('/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', '/bin/bash', file('container-runner').path)
                 .redirectErrorStream(true).redirectOutput(file('output')).start()

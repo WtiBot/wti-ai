@@ -46,6 +46,10 @@ TURN_SECONDS=5
 MAX_TURNS=3
 """
         mode(conf, 'rw-r--r--')
+        // The operator's state folders and the root-owned per-agent lock (README "Prepare a worker").
+        ['registrar', 'runs', 'locks'].each { file("root/var/lib/wtibot/$it").mkdirs() }
+        file("root/var/lib/wtibot/locks/${AGENT}.launch.lock").text = ''
+        mode(file("root/var/lib/wtibot/locks/${AGENT}.launch.lock"), 'rw-r--r--')
     }
 
     def 'a done turn is recorded as done and the launch exits 0'() {
@@ -138,22 +142,56 @@ MAX_TURNS=3
         'bad carry'   | '{"state":"done","unresolved":"junk"}'
     }
 
-    def 'a symlinked agent lock refuses (79) and never truncates what it points at'() {
+    def 'a symlinked agent lock refuses (64) and never touches what it points at'() {
         given:
         def registrar = file("root/var/lib/wtibot/registrar/${AGENT}.json")
-        registrar.parentFile.mkdirs()
         def evidence = '{"state":"checking-in","turn":"t-evidence","runId":"r","detail":""}'
         registrar.text = evidence
-        Files.createSymbolicLink(file("root/var/lib/wtibot/registrar/${AGENT}.lock").toPath(), registrar.toPath())
+        def lock = file("root/var/lib/wtibot/locks/${AGENT}.launch.lock")
+        lock.delete()
+        Files.createSymbolicLink(lock.toPath(), registrar.toPath())
 
         when:
         def result = launch()
 
         then:
-        result.code == 79
-        result.output.contains('is a symlink')
+        result.code == 64
+        result.output.contains('must be a root-owned file')
         registrar.text == evidence
         !file('checkins').exists()
+    }
+
+    def 'a symlinked state folder refuses (64) before anything is written'() {
+        given:
+        def runs = file('root/var/lib/wtibot/runs')
+        runs.delete()
+        file('elsewhere').mkdirs()
+        Files.createSymbolicLink(runs.toPath(), file('elsewhere').toPath())
+
+        when:
+        def result = launch()
+
+        then:
+        result.code == 64
+        result.output.contains('state folder')
+        file('elsewhere').list().length == 0
+        !file('checkins').exists()
+    }
+
+    def 'an uncertain end (#code) is written as unresolved in the same record'() {
+        given:
+        file('checkin-exit').text = code
+
+        when:
+        def result = launch()
+
+        then:
+        result.code == code as int
+        record().unresolved?.turn == record().turn
+        record().unresolved.state == 'blocked'
+
+        where:
+        code << ['74', '76', '77', '78']
     }
 
     private Map launch(String... extra) { finish(start(extra)) }
