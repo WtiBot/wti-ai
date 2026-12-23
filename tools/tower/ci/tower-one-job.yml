@@ -1,0 +1,61 @@
+# Inactive candidate for one owner-governed, synthetic trial in a private sandbox.
+name: Tower disposable trial
+'on':
+  workflow_dispatch:
+    inputs:
+      trusted_sha:
+        description: Independently approved full SHA of this workflow commit
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: tower-ci-first-job
+  cancel-in-progress: false
+jobs:
+  tower-offline:
+    if: >-
+      github.event.repository.private && !github.event.repository.fork &&
+      github.repository == vars.SMOKE_REPOSITORY && github.ref == vars.SMOKE_REF &&
+      github.actor == vars.SMOKE_OPERATOR && github.sha == vars.TOWER_ONCE_SHA &&
+      github.sha == inputs.trusted_sha && github.run_attempt == 1
+    runs-on: ${{ format('tower-wti-ci-{0}', github.run_id) }}
+    timeout-minutes: 15
+    steps:
+      - name: Check the disposable worker before checkout
+        shell: bash
+        env:
+          PLATFORM: ${{ runner.environment }}
+          WORKER: ${{ vars.SMOKE_WORKER_LOGIN }}
+          PIN: ${{ vars.TOWER_ONCE_SHA }}
+        run: |
+          set -euo pipefail
+          [[ $PLATFORM == self-hosted && $RUNNER_NAME == "tower-wti-ci-$GITHUB_RUN_ID" ]]
+          [[ $GITHUB_SHA == "$PIN" && $GITHUB_WORKFLOW_SHA == "$PIN" && $(id -u) != 0 && $(id -un) == "$WORKER" ]]
+          case " $(id -Gn) " in
+            *" sudo "*|*" wheel "*|*" docker "*|*" libvirt "*|*" lxd "*|*" disk "*) exit 1 ;;
+          esac
+          [[ -z ${SSH_AUTH_SOCK:-} && -z ${DOCKER_HOST:-} && -z ${CONTAINER_HOST:-} ]]
+          for p in /var/run/docker.sock /run/podman/podman.sock "/run/user/$(id -u)/podman/podman.sock"; do
+            [[ ! -e $p ]]
+          done
+          cd "$GITHUB_WORKSPACE"
+          shopt -s nullglob dotglob
+          entries=(*)
+          (( ${#entries[@]} == 0 ))
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: tools/tower/ci
+          sparse-checkout-cone-mode: false
+      - name: Verify the hosted-confirmed fixture on the preloaded image
+        shell: bash
+        env:
+          IMAGE: ${{ vars.SMOKE_IMAGE }}
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          bash tools/tower/ci/verify.sh --image "$IMAGE"
+          printf 'PASS run=%s sha=%s runner=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$RUNNER_NAME"
