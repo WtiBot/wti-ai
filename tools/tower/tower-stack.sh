@@ -56,7 +56,7 @@ ci_user=wti-ci
 ci_key_file= ci_source= accounts_only=0 ci_line= ci_blob=
 range_size=65536
 policy_rc=/usr/sbin/policy-rc.d
-units=() new_units=() made_policy=0
+units=() made_policy=0
 
 # next_range FILE... -> the first start, at or above 100000 and on a 65536 boundary, past
 # every range listed in the given subuid/subgid files.
@@ -149,6 +149,9 @@ account() {
         # become the worker.
         (( uid >= 1000 && uid < 60000 )) || die "$user exists with uid $uid; expected a normal user (1000-59999)."
         # No supplementary groups at all: only its own primary group.
+        local gid
+        gid=$(id -g "$user")
+        (( gid >= 1000 && gid < 60000 )) || die "$user's primary gid is $gid; expected a private group (1000-59999)."
         primary=$(id -gn "$user")
         [[ $primary == "$user" ]] || die "$user's primary group is $primary; expected its own group $user."
         extra=$(id -nG "$user" | tr ' ' '\n' | grep -vx "$primary" | paste -sd' ' -) || true
@@ -217,6 +220,9 @@ ci_account() {
         local uid primary extra shell
         uid=$(id -u "$ci_user")
         (( uid >= 1000 && uid < 60000 )) || die "$ci_user exists with uid $uid; expected a normal user (1000-59999)."
+        local gid
+        gid=$(id -g "$ci_user")
+        (( gid >= 1000 && gid < 60000 )) || die "$ci_user's primary gid is $gid; expected a private group (1000-59999)."
         primary=$(id -gn "$ci_user")
         [[ $primary == "$ci_user" ]] || die "$ci_user's primary group is $primary; expected $ci_user."
         extra=$(id -nG "$ci_user" | tr ' ' '\n' | grep -vx "$primary" | paste -sd' ' -) || true
@@ -370,6 +376,7 @@ jdks() {
     if [[ $mode == --dry-run ]]; then
         say "would: add the Adoptium repo ($adoptium_repo, suite $adoptium_suite) with key $adoptium_fpr"
         say "would: install ${want[*]}"
+        say 'unverified: the Temurin install plan can only be simulated once the repo is added; --apply simulates it (and refuses upgrades or removals) before installing.'
         say 'note: Temurin does not bundle JavaFX; old JavaFX builds need it separately.'
         return 0
     fi
@@ -395,13 +402,13 @@ metrics() {
     if [[ $mode == --apply ]]; then
         # Until every unit is confirmed listening on 127.0.0.1 only, any failure stops and disables
         # the metrics units, so nothing is left serving (or set to start) on all addresses.
-        new_units=("${want[@]}")   # the package names here are also the unit names
         trap 'metrics_down; drop_policy' EXIT
         if (( ${#want[@]} )); then
             # Keep new services from starting at install time, before they are bound to localhost.
             # An existing policy-rc.d belongs to someone else: stop rather than replace or remove it.
             [[ ! -e $policy_rc ]] || die "$policy_rc already exists; remove or review it first."
-            printf '#!/bin/sh\nexit 101\n' > "$policy_rc"; chmod 0755 "$policy_rc"; made_policy=1
+            made_policy=1   # set first, so a partly written file is still removed on failure
+            printf '#!/bin/sh\nexit 101\n' > "$policy_rc"; chmod 0755 "$policy_rc"
         fi
     fi
     (( ${#want[@]} == 0 )) || apt_install "${want[@]}"
@@ -437,16 +444,16 @@ metrics() {
 drop_policy() {
     if (( made_policy )); then rm -f "$policy_rc"; made_policy=0; fi
 }
-# metrics_down (on any failure): stop the metrics units this run (re)started, and also disable the
-# ones this run newly installed. Units that were enabled before this run stay enabled.
+# metrics_down (on any failure): stop AND disable every managed metrics unit, including ones that
+# were enabled before this run, so nothing comes back on the next boot with an unverified binding.
+# The units it disabled are printed so the operator can re-enable them once the binding is fixed.
 metrics_down() {
-    local u n
+    local u
     for u in "${units[@]}"; do
         systemctl stop "$u" >/dev/null 2>&1 || true
-        for n in "${new_units[@]}"; do
-            [[ $n != "$u" ]] || systemctl disable "$u" >/dev/null 2>&1 || true
-        done
+        systemctl disable "$u" >/dev/null 2>&1 || true
     done
+    (( ${#units[@]} == 0 )) || say "stopped and disabled: ${units[*]} (re-enable after fixing the binding)"
 }
 write_cadvisor_dropin() {
     local bin dir=/etc/systemd/system/cadvisor.service.d

@@ -17,7 +17,7 @@ bash ./tower-stack.sh --accounts-only --ci-ssh-public-key ci.pub --ci-ssh-allow-
 sudo bash ./tower-stack.sh --apply --accounts-only --ci-ssh-public-key ci.pub --ci-ssh-allow-from ADDRESS
 ```
 
-Both refuse a live USB or memory-backed root, simulate installs first, and stop if a package plan would upgrade or remove anything. Stage 2 skips
+Both refuse a live USB or memory-backed root, simulate installs first (stage 2 can simulate the Temurin JDKs only during --apply, after adding the repo), and stop if a package plan would upgrade or remove anything. Stage 2 skips
 anything already done, so it can be re-run.
 
 The one third-party repository is Adoptium (Eclipse Temurin), approved by James on Dec 23 for
