@@ -99,18 +99,37 @@ candidate() {
 }
 installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'; }
 
+# put_file PATH MODE: write stdin to PATH via a temp file in the same folder and a rename, so root
+# never writes through a symlink. PATH or its folder being a symlink, or PATH being anything but a
+# regular file, stops instead.
+put_file() {
+    local path=$1 mode=$2 dir tmp
+    dir=$(dirname -- "$path")
+    [[ -d $dir && ! -L $dir ]] || die "$dir is missing or a symlink; review it by hand."
+    [[ ! -L $path ]] || die "$path is a symlink; review it by hand."
+    [[ ! -e $path || -f $path ]] || die "$path is not a regular file; review it by hand."
+    tmp=$(mktemp -- "$dir/.wtibot.XXXXXX")
+    if ! { cat > "$tmp" && chmod "$mode" "$tmp" && mv -fT -- "$tmp" "$path"; }; then
+        rm -f -- "$tmp"; die "Could not write $path."
+    fi
+}
+# no_link PATH: stop if PATH is a symlink (dangling or not) or exists as anything but a regular file.
+no_link() {
+    [[ ! -L $1 ]] || die "$1 is a symlink; review it by hand."
+    [[ ! -e $1 || -f $1 ]] || die "$1 is not a regular file; review it by hand."
+}
+
 # set_default_args FILE ARGS -> make FILE's ARGS= line exactly ARGS. Refuses if FILE sets
 # ARGS to something else, since that is a local setting we would overwrite.
 set_default_args() {
     local file=$1 want=$2 have
+    no_link "$file"
     have=$(sed -n 's/^ARGS=//p' "$file" 2>/dev/null | tail -n 1)
     if [[ $have == "\"$want\"" ]]; then return 0; fi
     [[ -z $have || $have == '""' ]] || die "$file already sets ARGS=$have; review it by hand."
-    if grep -q '^ARGS=' "$file" 2>/dev/null; then
-        sed -i "s|^ARGS=.*|ARGS=\"$want\"|" "$file"
-    else
-        printf 'ARGS="%s"\n' "$want" >> "$file"
-    fi
+    # Rewritten through put_file (temp file and rename), never edited in place or appended to.
+    { if [[ -f $file ]]; then grep -v '^ARGS=' -- "$file" || true; fi
+      printf 'ARGS="%s"\n' "$want"; } | put_file "$file" 0644 || exit 1
 }
 
 check_system() {
@@ -361,7 +380,8 @@ adoptium_sources() {
         "$adoptium_repo" "$adoptium_suite" "$adoptium_keyring"
 }
 adoptium_repo_setup() {
-    local tmp fpr
+    local tmp out fpr
+    no_link "$adoptium_keyring"; no_link "$adoptium_list"
     if [[ -e $adoptium_keyring ]]; then
         [[ $(key_fpr "$adoptium_keyring") == "$adoptium_fpr" ]] ||
             die "$adoptium_keyring exists but is not the pinned Adoptium key; review it by hand."
@@ -374,15 +394,18 @@ adoptium_repo_setup() {
             rm -f "$tmp"
             die "Adoptium key fingerprint is ${fpr:-unreadable}, expected $adoptium_fpr. Nothing was added."
         fi
+        [[ ! -L /etc/apt/keyrings ]] || die '/etc/apt/keyrings is a symlink; review it by hand.'
         install -d -m 0755 /etc/apt/keyrings
-        gpg --batch --yes --dearmor -o "$adoptium_keyring" "$tmp"
-        chmod 0644 "$adoptium_keyring"; rm -f "$tmp"
+        out=$(mktemp)
+        gpg --batch --yes --dearmor -o "$out" "$tmp" || { rm -f "$tmp" "$out"; die 'Could not convert the Adoptium key.'; }
+        put_file "$adoptium_keyring" 0644 < "$out" || exit 1
+        rm -f "$tmp" "$out"
     fi
     if [[ -e $adoptium_list ]]; then
         [[ $(cat "$adoptium_list") == "$(adoptium_sources)" ]] ||
             die "$adoptium_list exists with other content; review it by hand."
     else
-        adoptium_sources > "$adoptium_list"; chmod 0644 "$adoptium_list"
+        adoptium_sources | put_file "$adoptium_list" 0644 || exit 1
     fi
     apt-get --error-on=any update ||
         die "apt update failed with the Adoptium repo (does it publish suite '$adoptium_suite'? see --adoptium-suite)."
@@ -483,9 +506,10 @@ metrics_down() {
 write_cadvisor_dropin() {
     local bin dir=/etc/systemd/system/cadvisor.service.d
     bin=$(command -v cadvisor) || die 'cadvisor binary not found after install.'
+    [[ ! -L $dir ]] || die "$dir is a symlink; review it by hand."
     mkdir -p "$dir"
-    printf '[Service]\nExecStart=\nExecStart=%s -listen_ip=127.0.0.1 -port=8080 -docker_only=false\n' "$bin" \
-        > "$dir/10-wtibot-localhost.conf"
+    printf '[Service]\nExecStart=\nExecStart=%s -listen_ip=127.0.0.1 -port=8080 -docker_only=false\n' "$bin" |
+        put_file "$dir/10-wtibot-localhost.conf" 0644 || exit 1
 }
 
 later_stages() {
