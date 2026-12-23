@@ -67,3 +67,44 @@ errors must return unknown and quarantine the job. Never prune.
 * Add Spock coverage for real offline Gradle resolution, cache misses and
   cross-job isolation. Repeat the controls on the production image, exercise
   real Podman cleanup failures and verify VM disposal before rollout.
+
+## Real Gradle cache check
+
+From the repository root on a disposable Debian amd64 worker run
+
+    tools/worker-hardening/gradle-proof /absolute/path/gradle-8.14.3-bin.zip
+
+Use the official binary ZIP from https://downloads.gradle.org/distributions/gradle-8.14.3-bin.zip
+(the script verifies its SHA-256), unzip, a complete Debian JDK 21 including
+javac, net-tools ifconfig and the namespace prerequisites above. Optional
+second and third arguments select a trusted ifconfig binary and JDK directory.
+Only use reviewed local tools. The namespace setup uses ifconfig to enable
+loopback, then drops capabilities before invoking the fixture. No external
+repository, image pull, credentials or preexisting cache is needed at runtime.
+
+This standalone check matches the Gradle and Java versions of the build
+stage at 18369c5617a336ba1a9eab9b49550e5f37f1b45f and reuses the synthetic
+Proof source at 01032258dd9f9e4ba55f905fa32ef35516a602a9. It exercises
+neither the OCI image nor the checkout workflow. Each phase gets a new
+network namespace with only loopback, a numeric no-route assertion inside
+Gradle and a new tmpfs project, home and writable Gradle user home.
+
+1. Seed Gradle from a temporary loopback-only Maven endpoint serving a
+   synthetic marker JAR. Export only modules-2 files and metadata.
+2. Mount that snapshot read-only at GRADLE_RO_DEP_CACHE. Resolve version 1
+   with --offline, check the resolved file path and marker contents, build
+   and execute Proof. Require synthetic-ok.
+3. In another fresh environment require Gradle's specific offline cache miss
+   for version 2. An unrelated build failure fails the check.
+
+This proves reuse for one synthetic artifact. Production seed provenance,
+full project dependency coverage and live image isolation remain open.
+
+## PR #1 integration blocker
+
+Keep all secret material outside model and shell reach, including environment,
+mounted files, command arguments and readable process state. Require a separate
+trusted broker before integration. Host lifecycle logs should contain only
+allowlisted status fields. Exclude raw transcripts, prompts, tool output,
+stdout and stderr, including failure and debug paths. This fixture supplies
+no broker and does not authorize live jobs.

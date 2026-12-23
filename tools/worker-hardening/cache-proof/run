@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+[[ $(cut -d: -f1 /proc/net/dev | tail -n +3 | xargs) == lo ]]
+mkdir "$HOME" "$GRADLE_USER_HOME" project
+cd project
+cp /fixture/*.gradle .
+mkdir -p src/main/java
+cat > src/main/java/Proof.java <<'JAVA'
+public class Proof {
+    public static void main(String[] args) {
+        if (Runtime.version().feature() != 21) throw new AssertionError();
+        System.out.println("synthetic-ok");
+    }
+}
+JAVA
+export PATH="$JAVA_HOME/bin:$PATH"
+gradle=(/opt/gradle/bin/gradle -q --no-daemon --max-workers=2 --no-watch-fs -Duser.home="$HOME" -Pproof="$1" resolveProof)
+if [[ $1 == seed ]]; then
+    "${gradle[@]}"
+    mkdir /seed/modules-2
+    cp -r "$GRADLE_USER_HOME"/caches/modules-2/{files-2.1,metadata-*} /seed/modules-2/
+    exit
+fi
+export GRADLE_RO_DEP_CACHE=/seed
+[[ ! -w /seed/modules-2 ]]
+if [[ $1 == hit ]]; then
+    "${gradle[@]}" --offline build
+    [[ $(java -cp build/classes/java/main Proof) == synthetic-ok ]]
+    echo 'PASS synthetic-ok'
+else
+    rc=0
+    "${gradle[@]}" --offline > /tmp/miss.log 2>&1 || rc=$?
+    [[ $rc == 1 ]]
+    grep -F 'No cached version of invalid.example:marker:2 available for offline mode' /tmp/miss.log
+    echo 'PASS offline cache miss'
+fi

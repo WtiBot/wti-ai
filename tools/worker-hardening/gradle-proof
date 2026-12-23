@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+[[ $(id -u) != 0 ]]
+archive=$(realpath -e "${1:?supply Gradle 8.14.3 binary zip}")
+link=$(realpath -e "${2:-/usr/sbin/ifconfig}")
+jdk=$(realpath -e "${3:-/usr/lib/jvm/java-21-openjdk-amd64}")
+[[ -x $jdk/bin/javac ]]
+cd "$(dirname "$0")"
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+cp "$archive" "$scratch/gradle.zip"
+(
+    cd "$scratch"
+    echo 'bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531  gradle.zip' | sha256sum -c -
+    unzip -q gradle.zip
+    mkdir seed
+)
+for mode in seed hit miss; do
+    mount=--ro-bind
+    [[ $mode != seed ]] || mount=--bind
+    timeout 120 env -i PATH=/usr/bin:/bin bwrap --unshare-user --uid 1001 --gid 1001 \
+        --unshare-pid --unshare-ipc --unshare-uts --hostname offline --new-session --die-with-parent \
+        --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/bin /bin \
+        --ro-bind /etc/java-21-openjdk /etc/java-21-openjdk --dev /dev --proc /proc --tmpfs /tmp \
+        --ro-bind "$link" /ifconfig --ro-bind "$scratch/gradle-8.14.3" /opt/gradle \
+        --ro-bind "$PWD/cache-proof" /fixture "$mount" "$scratch/seed" /seed \
+        --setenv HOME /tmp/home --setenv GRADLE_USER_HOME /tmp/gradle \
+        --ro-bind "$jdk" /opt/jdk --setenv JAVA_HOME /opt/jdk \
+        --remount-ro / --chdir /tmp -- unshare --map-user=1001 --map-group=1001 --net --keep-caps \
+        bash -ec '/ifconfig lo up; exec setpriv --ambient-caps=-all --inh-caps=-all --bounding-set=-all --no-new-privs bash /fixture/run "$1"' bash "$mode"
+done
