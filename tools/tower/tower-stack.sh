@@ -8,7 +8,7 @@ export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 usage() {
     cat <<'HELP'
-Usage: bash tower-stack.sh [--dry-run | --apply | --help]
+Usage: bash tower-stack.sh [--dry-run | --apply] [--with-jdk21] [--adoptium-suite NAME] | --help
   --dry-run   Default. Show what would change. Changes nothing.
   --apply     Run as root on the installed Tower, after `tower-provision.sh --apply`.
 
@@ -19,8 +19,10 @@ What --apply does, each step skipped when already done:
      placed after every existing range in /etc/subuid and /etc/subgid.
   3. loginctl enable-linger wti-bot, so its user services and /run/user/UID exist
      without a login. Then reports cgroup v2 and `podman info` as wti-bot.
-  4. JDK 17 (openjdk-17-jdk-headless) from the configured Ubuntu archive, and JDK 8
-     only if that archive offers it. No third-party repositories.
+  4. Full Eclipse Temurin JDKs 8 and 17 (21 with --with-jdk21) from the Adoptium APT
+     repository, the one third-party repository (approved by James). Its signing key is
+     pinned by fingerprint; a mismatch adds nothing and stops. --adoptium-suite NAME uses
+     another Ubuntu codename if Adoptium doesn't publish this release yet.
   5. Prometheus and the node exporter (and cAdvisor if the archive offers it), from the
      Ubuntu archive, listening on 127.0.0.1 only. Services are kept from starting
      until they are bound to localhost; if any port is missing or listens beyond
@@ -55,9 +57,27 @@ next_range() {
     done
     printf '%s\n' $(( (end + range_size - 1) / range_size * range_size ))
 }
-# has_range FILE -> true if wti-bot already has at least one full range in FILE.
+# has_range FILE -> true if wti-bot already has a full range in FILE. A wti-bot range that starts
+# below 100000 (system ids) or overlaps another account's range stops the script instead.
 has_range() {
-    awk -F: -v u="$user" -v n="$range_size" '$1 == u && $3 >= n { ok = 1 } END { exit !ok }' "$1"
+    local verdict
+    verdict=$(awk -F: -v u="$user" -v n="$range_size" '
+        NF == 3 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ { name[NR] = $1; lo[NR] = $2; hi[NR] = $2 + $3 - 1 }
+        END {
+            for (i in name) {
+                if (name[i] != u) continue
+                if (lo[i] < 100000) { print "bad " lo[i] " starts below 100000"; exit }
+                for (j in name) if (name[j] != u && lo[i] <= hi[j] && lo[j] <= hi[i]) {
+                    print "bad " lo[i] " overlaps " name[j]; exit }
+                if (hi[i] - lo[i] + 1 >= n) ok = 1
+            }
+            print (ok ? "ok" : "none")
+        }' "$1")
+    case $verdict in
+        ok) return 0 ;;
+        none) return 1 ;;
+        *) die "$user's range in $1 is unsafe (${verdict#bad }); fix it by hand first." ;;
+    esac
 }
 # candidate PACKAGE -> true if the configured APT sources offer PACKAGE.
 candidate() {
@@ -189,19 +209,72 @@ apt_install() {
     fi
 }
 
-# --- 4. JDKs ----------------------------------------------------------------------------------
+# --- 4. JDKs: Eclipse Temurin (Adoptium) ------------------------------------------------------
+# James, Dec 23: full Temurin JDKs (graphical integration tests need a full JDK, not headless).
+# This is the one third-party APT repository, approved by James. Its signing key is pinned by
+# fingerprint: if the downloaded key doesn't match, nothing is added and the script stops.
+# Check the pin against https://adoptium.net/installation/linux/ before the first --apply.
+adoptium_fpr=3B04D753C9050D9A5D343F39843C48A565F8F04B
+adoptium_key_url=https://packages.adoptium.net/artifactory/api/gpg/key/public
+adoptium_repo=https://packages.adoptium.net/artifactory/deb
+adoptium_keyring=/etc/apt/keyrings/adoptium.gpg
+adoptium_list=/etc/apt/sources.list.d/adoptium.sources
+
+# key_fpr FILE -> the fingerprint of the single primary key in FILE, or nothing.
+key_fpr() {
+    local fprs
+    fprs=$(gpg --batch --show-keys --with-colons "$1" 2>/dev/null |
+        awk -F: '$1 == "pub" { want = 1; next } $1 == "fpr" && want { print $10; want = 0 }')
+    [[ $(wc -l <<< "$fprs") == 1 ]] && printf '%s\n' "$fprs"
+}
+adoptium_sources() {
+    printf 'Types: deb\nURIs: %s\nSuites: %s\nComponents: main\nSigned-By: %s\n' \
+        "$adoptium_repo" "$adoptium_suite" "$adoptium_keyring"
+}
+adoptium_repo_setup() {
+    local tmp fpr
+    if [[ -e $adoptium_keyring ]]; then
+        [[ $(key_fpr "$adoptium_keyring") == "$adoptium_fpr" ]] ||
+            die "$adoptium_keyring exists but is not the pinned Adoptium key; review it by hand."
+    else
+        tmp=$(mktemp)
+        curl --fail --silent --show-error --proto '=https' --tlsv1.2 --max-time 60 \
+            -o "$tmp" "$adoptium_key_url" || { rm -f "$tmp"; die 'Could not download the Adoptium key.'; }
+        fpr=$(key_fpr "$tmp") || true
+        if [[ $fpr != "$adoptium_fpr" ]]; then
+            rm -f "$tmp"
+            die "Adoptium key fingerprint is ${fpr:-unreadable}, expected $adoptium_fpr. Nothing was added."
+        fi
+        install -d -m 0755 /etc/apt/keyrings
+        gpg --batch --yes --dearmor -o "$adoptium_keyring" "$tmp"
+        chmod 0644 "$adoptium_keyring"; rm -f "$tmp"
+    fi
+    if [[ -e $adoptium_list ]]; then
+        [[ $(cat "$adoptium_list") == "$(adoptium_sources)" ]] ||
+            die "$adoptium_list exists with other content; review it by hand."
+    else
+        adoptium_sources > "$adoptium_list"; chmod 0644 "$adoptium_list"
+    fi
+    apt-get --error-on=any update ||
+        die "apt update failed with the Adoptium repo (does it publish suite '$adoptium_suite'? see --adoptium-suite)."
+}
 jdks() {
-    say '== 4. JDKs (Ubuntu archive only)'
-    local want=()
-    if installed openjdk-17-jdk-headless; then say 'ok: JDK 17 installed'
-    elif candidate openjdk-17-jdk-headless; then want+=(openjdk-17-jdk-headless)
-    else die 'openjdk-17-jdk-headless has no APT candidate; the builds need JDK 17.'
+    say '== 4. JDKs: Eclipse Temurin (Adoptium repo, key pinned by fingerprint)'
+    local want=() v versions=(8 17)
+    (( with_jdk21 )) && versions+=(21)
+    for v in "${versions[@]}"; do
+        installed "temurin-$v-jdk" && say "ok: temurin-$v-jdk installed" || want+=("temurin-$v-jdk")
+    done
+    (( ${#want[@]} )) || return 0
+    if [[ $mode == --dry-run ]]; then
+        say "would: add the Adoptium repo ($adoptium_repo, suite $adoptium_suite) with key $adoptium_fpr"
+        say "would: install ${want[*]}"
+        say 'note: Temurin does not bundle JavaFX; old JavaFX builds need it separately.'
+        return 0
     fi
-    if installed openjdk-8-jdk-headless; then say 'ok: JDK 8 installed'
-    elif candidate openjdk-8-jdk-headless; then want+=(openjdk-8-jdk-headless)
-    else say 'GAP: JDK 8 is not in the configured Ubuntu archive. XApi'"'"'s legacy Gradle builds need it; decide separately (no third-party repo added here).'
-    fi
-    (( ${#want[@]} == 0 )) || apt_install "${want[@]}"
+    command -v gpg >/dev/null || apt_install gnupg
+    adoptium_repo_setup
+    apt_install "${want[@]}"
 }
 
 # --- 5. Local-only metrics --------------------------------------------------------------------
@@ -294,13 +367,22 @@ LATER
 }
 
 main() {
-    (( $# <= 1 )) || { usage >&2; exit 2; }
-    mode=${1---dry-run}
-    case "$mode" in
-        --help|-h) usage; exit 0 ;;
-        --dry-run|--apply) ;;
-        *) printf 'Unknown option: %s\n' "$mode" >&2; usage >&2; exit 2 ;;
-    esac
+    mode=--dry-run with_jdk21=0
+    # shellcheck source=/dev/null
+    adoptium_suite=$( . /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-}")
+    while (( $# )); do
+        case "$1" in
+            --help|-h) usage; exit 0 ;;
+            --dry-run|--apply) mode=$1 ;;
+            --with-jdk21) with_jdk21=1 ;;
+            --adoptium-suite)
+                [[ ${2:-} =~ ^[a-z]{3,20}$ ]] || { printf 'Bad --adoptium-suite\n' >&2; exit 2; }
+                adoptium_suite=$2; shift ;;
+            *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+        esac
+        shift
+    done
+    [[ $adoptium_suite =~ ^[a-z]{3,20}$ ]] || die 'Cannot tell the Ubuntu codename for the Adoptium repo; pass --adoptium-suite.'
     check_system
     if [[ $mode == --apply ]]; then
         (( EUID == 0 )) || die 'Use: sudo bash ./tower-stack.sh --apply'
