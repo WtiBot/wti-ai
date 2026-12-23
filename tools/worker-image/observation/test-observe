@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "$0")"
+here=$PWD
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+cd "$tmp"
+run=synthetic-worker-20261223t120000z-01234567
+turn=11111111-1111-4111-8111-111111111111
+pin=sha256:$(printf 'a%.0s' {1..64})
+log=$run.$turn.log
+progress='synthetic-add progress subtotal=39'
+expected() {
+    printf '{"type":"synthetic.progress","workerId":"synthetic-worker","questId":"synthetic-add","runId":"%s","turnId":"%s","step":1}\n' "$run" "$turn"
+}
+admit() {
+    printf '%s synthetic-worker synthetic-add %s %s %s %s %s %s %s\n' \
+        "${1-admitted-running}" "$run" "$turn" "$pin" "$(( $(date +%s) + ${2-25} ))" \
+        "$pid" "$(awk '{print $22}' "/proc/$pid/stat")" "$(stat -c '%d:%i' "$log")" > next
+    mv next current
+}
+observe() {
+    timeout 2 bash "$here/observe" "${1-$run}" "${2-$turn}" "${3-$pin}" > receipt 2> diagnostic
+}
+reject() {
+    local label=$1 rc=0
+    shift
+    observe "$@" || rc=$?
+    [[ $rc == 75 && ! -s receipt && ! -s diagnostic ]] || { echo "Failure $label ($rc)" >&2; exit 1; }
+    echo "Passed refusal $label"
+}
+pid=$$
+printf '%s\nTRANSCRIPT_CANARY\n' "$progress" > "$log"
+reject unknown
+admit unadmitted; reject unadmitted
+admit finished; reject finished
+admit admitted-running -1; reject expired
+admit
+sed "s/$turn/${turn%?}2/" current > next; mv next current
+reject stale-admission
+admit
+reject wrong-run "${run%?}8"
+reject wrong-turn "$run" "${turn%?}2"
+reject wrong-digest "$run" "$turn" "${pin%?}b"
+reject missing-pin "$run" "$turn" ''
+mv current admission; ln -s admission current; reject linked-admission; unlink current; mv admission current
+mv "$log" original
+reject missing-log
+ln -s original "$log"; reject symlink; unlink "$log"
+mkfifo "$log"; reject fifo; unlink "$log"
+ln original "$log"; reject hardlink; unlink "$log"
+cp original "$log"; reject substituted; unlink "$log"
+mv original "$log"
+chmod 0644 "$log"; reject unsafe-mode; chmod 0600 "$log"
+chmod 0755 .; reject unsafe-directory; chmod 0700 .
+: > "$log"; reject empty
+printf '%s' "$progress" > "$log"; reject incomplete
+printf 'TRANSCRIPT_CANARY\n%s\n' "$progress" > "$log"; reject second-line
+printf '%s\0\n' "$progress" > "$log"; reject nul
+printf '%sEXTRA\n' "$progress" > "$log"; reject extra
+printf '%s\nTRANSCRIPT_CANARY\n' "$progress" > "$log"
+observe
+cmp -s receipt <(expected) && [[ ! -s diagnostic ]] || exit 1
+echo 'Passed fixed operation only'
+reject duplicate
+
+# The reader sees only the fake receipt and the trusted process identity.
+read_receipt() {
+    sleep 15
+    cmp -s receipt <(expected)
+    kill -0 "$pid"
+    [[ $(awk '$3 ~ /^[RS]$/ {print $22}' "/proc/$pid/stat") == "$start" ]]
+}
+# Fresh turn, real local synthetic process, independent fake receipt reader.
+turn=22222222-2222-4222-8222-222222222222
+log=$run.$turn.log
+export WTIBOT_WORKER=synthetic-worker WTIBOT_TURN=$turn
+fixture=$(bash "$here/../test-stand-in" --fixture | jq -c --arg t "$turn" '.turnId=$t')
+bash "$here/../stand-in-midturn" <<<"$fixture" > "$log" 2>&1 &
+pid=$!
+for ((i=0; i<40; i++)); do
+    [[ -s $log ]] && break
+    sleep 0.05
+done
+[[ -s $log ]]
+admit
+observe
+[[ ! -s diagnostic ]]
+start=$(awk '{print $9}' current)
+read_receipt &
+reader=$!
+wait "$reader"
+echo 'Passed independent receipt check at 15s with same process running'
+rc=0
+wait "$pid" || rc=$?
+[[ $rc == 10 ]]
+reject exited
+echo 'Passed synthetic exit 10'
