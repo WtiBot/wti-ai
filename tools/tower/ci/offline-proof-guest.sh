@@ -38,7 +38,18 @@ install_packages() {
     (( ${#debs[@]} > 0 )) || fail 'No staged packages'
     [[ $(wc -l < "$media/packages.tsv") == "${#debs[@]}" ]] || fail 'Package inventory mismatch'
     export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
-    local apt=(apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- -o DPkg::Lock::Timeout=120
+    local apt_dir
+    apt_dir=$(mktemp -d -- "${TMPDIR:-/var/tmp}/tower-proof-apt.XXXXXXXX")
+    mkdir -p -- "$apt_dir"/{sources.list.d,lists/partial,cache/archives/partial}
+    : > "$apt_dir/sources.list"
+    # Noble APT with --no-download hands dpkg an absolute path on an archive
+    # cache hit. Stage only the SHA256SUMS-verified, APT-named files from the ISO.
+    cp --reflink=auto -- "${debs[@]}" "$apt_dir/cache/archives/"
+    local apt=(apt-get
+         -o "Dir::Etc::sourcelist=$apt_dir/sources.list" -o "Dir::Etc::sourceparts=$apt_dir/sources.list.d"
+         -o "Dir::State::lists=$apt_dir/lists" -o "Dir::Cache=$apt_dir/cache"
+         -o "Dir::Cache::pkgcache=$apt_dir/cache/pkgcache.bin" -o "Dir::Cache::srcpkgcache=$apt_dir/cache/srcpkgcache.bin"
+         -o "Dir::Cache::archives=$apt_dir/cache/archives" -o DPkg::Lock::Timeout=120
          -o Dpkg::Options::=--force-confold --no-download --no-remove --no-install-recommends)
     "${apt[@]}" -s install "${debs[@]}" > "$plan"
     if grep -Eq '^Remv |will be DOWNGRADED' "$plan"; then fail 'Unsafe offline package plan'; fi

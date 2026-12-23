@@ -54,6 +54,8 @@ sudo bash tools/tower/ci/tower-offline-boot.sh --prove "$STAGE_ISO" "$STAGE_SHA2
 
 The helper prints a fresh proof UUID and storage directory. No guest login is required. It checks both files inside the generated NoCloud seed, hashes the read-only staging ISO and inspects the paused domain before resume. Inside that guest, cloud-init verifies the ISO again, installs its listed packages, and gives a locked, unprivileged local account its own rootless Podman store. That worker checks the image config ID and runs the staged synthetic checkout and Gradle build. The runner archive stays on the ISO.
 
+Noble APT with `--no-download` needs its archive cache populated before handing files to dpkg. The guest copies only the verified ISO packages to a fresh private cache and uses empty local source and index directories. To retry a `packages` failure, run the updated helper on a fresh UUID with the same verified ISO. Earlier trial diagnostics stay in their own directory. On Noble, `bash tools/tower/ci/test-offline-apt.sh` exercises this path as an ordinary user using two synthetic packages, a local file index, and fake dpkg. The regression needs `dpkg-dev`.
+
 Require host exit zero, a JSON receipt with the printed UUID, expected ISO digest, `result=pass`, `phase=complete` and `guest_exit=0`, followed by confirmation that the proof VM is absent. Guest failure records its phase. A missing valid serial result returns 124 after the configured receipt wait. Download and seed preparation precede that wait. A host-side setup failure can stop before a guest receipt exists. The helper retains the overlay and logs for inspection.
 
 ```bash

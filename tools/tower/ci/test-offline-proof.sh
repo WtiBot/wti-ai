@@ -136,8 +136,8 @@ pkg_test() (
     mode=$1
     apt-get() {
         [[ " $* " == *' --no-download --no-remove --no-install-recommends '* &&
-           " $* " == *' Dir::Etc::sourcelist=/dev/null '* &&
-           " $* " == *' Dir::Etc::sourceparts=- '* && ${!#} == "$work/pkgmedia/debs/local.deb" ]] || return 83
+           " $* " == *" Dir::Etc::sourcelist=$work/tower-proof-apt."* &&
+           " $* " == *" Dir::Cache::archives=$work/tower-proof-apt."* && ${!#} == "$work/pkgmedia/debs/local.deb" ]] || return 83
         if [[ " $* " == *' -s '* ]]; then
             if [[ $mode == downgrade ]]; then echo 'The following packages will be DOWNGRADED:'; fi
         else
@@ -148,6 +148,7 @@ pkg_test() (
         [[ $* == *'demo' ]] || return 84
         if [[ $mode == version ]]; then echo 'ii  2.0 amd64'; else echo 'ii  1.0 amd64'; fi
     }
+    export TMPDIR="$work"
     install_packages "$work/pkgmedia" "$work/plan-$mode"
 )
 export -f pkg_test
