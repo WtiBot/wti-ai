@@ -5,7 +5,7 @@ Two stages, each `--dry-run` by default. Read the dry run, then apply.
 | Stage | Script | Author | What it does |
 |---|---|---|---|
 | 1 | `tower-provision.sh` | Sys | Base build tools and rootless Podman prerequisites from the Ubuntu archive. |
-| 2 | `tower-stack.sh` | Dooit (draft) | `wti-bot` account (uid 1000+, locked, nologin, no supplementary groups), its subuid/subgid range (refusing unsafe or overlapping ones), linger, a rootless Podman report; full Eclipse Temurin JDKs 8 and 17 (21 with `--with-jdk21`) from the Adoptium repo; Prometheus + node exporter (+ cAdvisor if available) on 127.0.0.1 only; any failure stops and disables the metrics units. |
+| 2 | `tower-stack.sh` | Dooit (draft) | `wti-bot` account (uid 1000+, locked, nologin, no supplementary groups), its subuid/subgid range (refusing unsafe or overlapping ones), linger, a rootless Podman report; full Eclipse Temurin JDKs 8, 17 and 25 (21 with `--with-jdk21`) from the Adoptium repo, every tool registered with update-alternatives and Temurin 17 set as the default java (other JDKs, such as Ubuntu's OpenJDK 25 from stage 1, stay installed); Prometheus + node exporter (+ cAdvisor if available) on 127.0.0.1 only; any failure stops and disables the metrics units. |
 
 ```bash
 bash ./tower-provision.sh                # stage 1 dry run

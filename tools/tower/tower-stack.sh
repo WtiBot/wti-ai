@@ -34,7 +34,7 @@ What --apply does, each step skipped when already done:
      placed after every existing range in /etc/subuid and /etc/subgid.
   3. loginctl enable-linger wti-bot, so its user services and /run/user/UID exist
      without a login. Then reports cgroup v2 and `podman info` as wti-bot.
-  4. Full Eclipse Temurin JDKs 8 and 17 (21 with --with-jdk21) from the Adoptium APT
+  4. Full Eclipse Temurin JDKs 8, 17 and 25 (21 with --with-jdk21) from the Adoptium APT
      repository, the one third-party repository (approved by James). Its signing key is
      pinned by fingerprint; a mismatch adds nothing and stops. --adoptium-suite NAME uses
      another Ubuntu codename if Adoptium doesn't publish this release yet.
@@ -392,7 +392,8 @@ apt_install() {
 }
 
 # --- 4. JDKs: Eclipse Temurin (Adoptium) ------------------------------------------------------
-# James, Dec 23: full Temurin JDKs (graphical integration tests need a full JDK, not headless).
+# James, Dec 23: full Temurin JDKs (graphical integration tests need a full JDK, not headless),
+# 8, 17 and 25; Temurin 17 is the default java (update-alternatives, manual mode).
 # This is the one third-party APT repository, approved by James. Its signing key is pinned by
 # fingerprint: if the downloaded key doesn't match, nothing is added and the script stops.
 # Check the pin against https://adoptium.net/installation/linux/ before the first --apply.
@@ -457,13 +458,18 @@ adoptium_repo_setup() {
 }
 jdks() {
     say '== 4. JDKs: Eclipse Temurin (Adoptium repo, key pinned by fingerprint)'
-    local want=() v versions=(8 17)
-    (( with_jdk21 )) && versions+=(21)
-    for v in "${versions[@]}"; do
+    local want=() v
+    jdk_versions=(8 17 25)
+    (( with_jdk21 )) && jdk_versions+=(21)
+    for v in "${jdk_versions[@]}"; do
         installed "temurin-$v-jdk" && say "ok: temurin-$v-jdk installed" || want+=("temurin-$v-jdk")
     done
-    (( ${#want[@]} )) || return 0
+    if (( ${#want[@]} == 0 )); then
+        if [[ $mode == --apply ]]; then java_alternatives; else say 'would: register every Temurin tool with update-alternatives and make Temurin 17 the default java'; fi
+        return 0
+    fi
     if [[ $mode == --dry-run ]]; then
+        say 'would: register every Temurin tool with update-alternatives and make Temurin 17 the default java (other JDKs, like Ubuntu'"'"'s OpenJDK 25, stay installed)'
         say "would: add the Adoptium repo ($adoptium_repo, suite $adoptium_suite) with key $adoptium_fpr"
         say "would: install ${want[*]}"
         say 'unverified: the Temurin install plan can only be simulated once the repo is added; --apply simulates it (and refuses upgrades or removals) before installing.'
@@ -473,6 +479,42 @@ jdks() {
     command -v gpg >/dev/null || apt_install gnupg
     adoptium_repo_setup
     apt_install "${want[@]}"
+    java_alternatives
+}
+
+# temurin_home V: the JDK folder that the temurin-V-jdk package installed, from its own file list.
+temurin_home() {
+    local java
+    java=$(dpkg -L "temurin-$1-jdk" 2>/dev/null | grep -m1 -E '^/usr/lib/jvm/[^/]+/bin/java$') || return 1
+    printf '%s\n' "${java%/bin/java}"
+}
+# java_alternatives: every tool in each Temurin JDK's bin/ is registered with update-alternatives
+# (the packages normally do this; anything missing is added, using the group's existing link), and
+# every tool Temurin 17 provides is set to Temurin 17 in manual mode, so it stays the default even
+# when another JDK (such as Ubuntu's OpenJDK 25) has a higher priority. Nothing is removed.
+java_alternatives() {
+    local v home path name link
+    for v in "${jdk_versions[@]}"; do
+        home=$(temurin_home "$v") || die "temurin-$v-jdk is installed but its bin/java was not found."
+        for path in "$home"/bin/*; do
+            [[ -f $path && -x $path ]] || continue
+            name=${path##*/}
+            update-alternatives --list "$name" 2>/dev/null | grep -qxF -- "$path" && continue
+            link=$(update-alternatives --query "$name" 2>/dev/null | awk '$1 == "Link:" { print $2; exit }')
+            [[ -n $link ]] || link=/usr/bin/$name
+            say "+ register $path as an alternative for $name"
+            update-alternatives --install "$link" "$name" "$path" $(( 100 + v )) >/dev/null
+        done
+    done
+    home=$(temurin_home 17) || die 'Temurin 17 is not installed, so it cannot be the default.'
+    for path in "$home"/bin/*; do
+        name=${path##*/}
+        update-alternatives --list "$name" 2>/dev/null | grep -qxF -- "$path" || continue
+        update-alternatives --set "$name" "$path" >/dev/null
+    done
+    [[ $(readlink -f /usr/bin/java) == "$(readlink -f "$home/bin/java")" ]] ||
+        die "update-alternatives did not make Temurin 17 the default java; see: update-alternatives --display java"
+    say "ok: default java is Temurin 17: $(java -version 2>&1 | head -n 1)"
 }
 
 # --- 5. Local-only metrics --------------------------------------------------------------------
