@@ -28,7 +28,8 @@ stops. Temurin doesn't bundle JavaFX.
 **CI over SSH (James, Dec 23):** `wti-ci` is a normal account (own group only, password locked,
 bash) created only when a key is given. Its one key is installed as
 `from="ADDRESS",restrict ...`: remote commands from that address only, no interactive terminal,
-no port/agent/X11 forwarding. The address and key are supplied at run time and never stored in
+no port/agent/X11 forwarding. ADDRESS is one IPv4 or IPv6 address or network (IPv4 /8-/32,
+IPv6 /16-/128, no host bits past the prefix), checked with python3's `ipaddress`. The address and key are supplied at run time and never stored in
 this repo. `wti-bot` gets no SSH. Existing keys are kept; the same key already present with other
 options stops the script. `--accounts-only` does the account steps without packages or services.
 
