@@ -176,9 +176,19 @@ class WorkerTurnCheckInSpec extends Specification {
                        WORKER, RUN, turn, revision, '30', limit]
         def start = new ProcessBuilder(command).redirectErrorStream(true)
         start.environment().put('HOST_FIXTURE_SECRET', 'fixture-only secret')
-        def process = start.start()
-        assert process.waitFor(15, TimeUnit.SECONDS)
-        [code: process.exitValue(), output: process.inputStream.getText('UTF-8')]
+        def output = file("output-${turn}")
+        def process = start.redirectOutput(output).start()
+        try {
+            assert process.waitFor(15, TimeUnit.SECONDS): 'check-in fixture timed out'
+            return [code: process.exitValue(), output: output.getText('UTF-8')]
+        } finally {
+            if (process.isAlive()) {
+                def children = process.toHandle().descendants().toList()
+                process.destroyForcibly()
+                children.reverseEach { it.destroyForcibly() }
+                assert process.waitFor(3, TimeUnit.SECONDS)
+            }
+        }
     }
 
     /** A complete, fresh snapshot for one worker with one message, assignment and waiting reason. */
