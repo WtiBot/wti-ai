@@ -224,6 +224,25 @@ MAX_TURNS=3
         record().state == 'blocked'
     }
 
+    def 'a runner still holding this worker\'s lock refuses before admission (73)'() {
+        given:
+        def lock = file("root/var/lib/wtibot/locks/${AGENT}.runner.lock")
+        lock.text = ''
+        mode(lock, 'rw-r--r--')
+        def holder = new ProcessBuilder('flock', lock.path, 'sleep', '20').start()
+        sleep 300
+
+        when:
+        def result = launch()
+
+        then:
+        result.code == 73
+        !file('checkins').exists()
+
+        cleanup:
+        holder?.destroyForcibly()
+    }
+
     /** The operator's approval: the turn id in the root-owned (here: test-owned) locks folder. */
     private void approve(String turn) {
         def f = file("root/var/lib/wtibot/locks/${AGENT}.accept")

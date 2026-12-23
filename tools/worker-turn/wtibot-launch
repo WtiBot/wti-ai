@@ -268,6 +268,15 @@ for (( n = 1; n <= max_turns; n++ )); do
         record blocked "" 'could not ask podman whether a container is still running'
         die 'could not ask podman whether a container is still running; nothing was run' 69
     fi
+    # A runner that holds this worker's root-owned lock is mid-turn (perhaps not yet visible to
+    # podman ps): refuse too. The probe releases the lock before check-in, since the runner of this
+    # turn takes it after admission. The remaining gap needs a direct runner start by wti-bot itself,
+    # which James decided to trust for now (README "Account boundary").
+    runner_lockfile="$state/locks/$agent.runner.lock"
+    if [[ -z "$live" ]] && protected_file "$runner_lockfile" &&
+            ! flock -n "$runner_lockfile" true 2>/dev/null; then
+        live='runner lock held'
+    fi
     if [[ -n "$live" ]]; then
         record blocked "" 'an earlier container for this agent is still running; nothing was admitted'
         die "an earlier container for agent $agent is still running; nothing was admitted" 73
