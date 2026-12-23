@@ -8,7 +8,8 @@
 #   0, 10, 11 = the worker's own result (turn closed / quest done or handed off / blocked)
 #   64 = bad snapshot or missing/unsafe setup   65 = snapshot doesn't assign the run's quest
 #   69 = no rootless podman                     70 = the worker failed (any other container exit)
-#   73 = a container for this worker is still running   143 = cancelled (TERM from the gate)
+#   73 = a container for this worker is still running   143 = cancelled; container confirmed gone
+#   74 = cancelled, but the container could not be confirmed gone
 # DRAFT (Dooit, WORKER-STATUS-01 01.8); Sys owns review. See README "wtibot-launch".
 set +x
 set -euo pipefail
@@ -85,12 +86,45 @@ running=$("$runtime" ps -q --filter "name=^wtibot-${worker//./\\.}-[0-9a-f]{8}\$
 [[ -z "$running" ]] || exit 73
 
 # podman runs as a child we wait on, not via exec. Killing the podman client does not stop the
-# container, so on TERM (deadline or cancellation from the gate) stop the container by name:
-# TERM, then KILL after 5s. check-in's `timeout -k 15s` leaves time for this before it kills us.
-stop_container() {
-    "$runtime" stop -t 5 -- "$name" >/dev/null 2>&1 || "$runtime" kill -- "$name" >/dev/null 2>&1 || true
+# container, so on TERM (deadline or cancellation from the gate) stop the container by name, then
+# confirm it is gone before exiting: at most about 15s (stop 5s, client 3s, removal 5s), inside
+# check-in's `timeout -k 30s` window.
+#   143 = the container was stopped and is confirmed gone
+#    74 = the container could not be confirmed gone (a later launch then refuses with 73)
+client= cancelled=0
+gone() {
+    local r=0
+    "$runtime" container exists -- "$name" >/dev/null 2>&1 || r=$?
+    (( r == 1 ))   # 1 = no such container; 0 = still there; anything else = can't tell
 }
-trap 'stop_container; wait 2>/dev/null; exit 143' TERM INT HUP
+stop_container() {
+    local i
+    # TERM, then KILL after 5s; if that fails (or the container isn't created yet), kill it outright.
+    "$runtime" stop -t 5 -- "$name" >/dev/null 2>&1 || "$runtime" kill -- "$name" >/dev/null 2>&1 || true
+    # Stop the client too, so a container that was still being created isn't started after this.
+    # The client gets 3s to exit after TERM, then KILL; this never waits on it unbounded.
+    if [[ -n "$client" ]]; then
+        kill -TERM "$client" 2>/dev/null || true
+        for (( i = 0; i < 6 && $(kill -0 "$client" 2>/dev/null && echo 1 || echo 0); i++ )); do sleep 0.5; done
+        kill -KILL "$client" 2>/dev/null || true
+        wait "$client" 2>/dev/null || true
+    fi
+    # `run --rm` removes the container when it ends; confirm, and force-remove if it lingers.
+    for (( i = 0; i < 5; i++ )); do
+        gone && return 0
+        "$runtime" rm -f -t 0 -- "$name" >/dev/null 2>&1 || true
+        sleep 1
+    done
+    gone
+}
+cancel() {
+    cancelled=1
+    [[ -n "$client" ]] || return 0   # nothing started yet; handled right after the start below
+    if stop_container; then exit 143; fi
+    printf 'container-runner: could not confirm container %s stopped\n' "$name" >&2
+    exit 74
+}
+trap cancel TERM INT HUP
 
 # Only the worker's credentials (read-only) and workspace (read-write) enter the container.
 rc=0
@@ -104,7 +138,10 @@ rc=0
     -v "$work:/work:rw" -w /work \
     -e WTIBOT_WORKER="$worker" -e WTIBOT_TURN="$turn" \
     "$image" <<<"$snapshot" &
-wait "$!" || rc=$?
+client=$!
+(( cancelled == 0 )) || cancel   # a signal arrived before the client's pid was known
+wait "$client" || rc=$?
+client=
 # The worker's own results pass through; anything else is reported as "worker failed" (70), so a
 # worker can never return a code the launcher reads as a gate or runner refusal.
 case $rc in

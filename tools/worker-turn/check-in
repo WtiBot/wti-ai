@@ -156,7 +156,7 @@ fi
 # Do not pass host environment or the host's inherited file descriptors to that launcher.
 #
 # The runner runs as a child we wait on, so cancellation can be forwarded to it (see above).
-# TERM gives the runner up to 15s to stop its container before timeout kills it.
+# TERM gives the runner up to 30s to stop its container and confirm it is gone before timeout kills it.
 if (( cancelled )); then
     rc=143
 else
@@ -166,7 +166,7 @@ else
             fd=${path##*/}
             if [[ "$fd" =~ ^[0-9]+$ ]] && (( fd > 2 )); then exec {fd}<&- || exit 126; fi
         done
-        exec env -i PATH=/usr/bin:/bin LC_ALL=C timeout -k 15s "$turn_seconds" "$runner"
+        exec env -i PATH=/usr/bin:/bin LC_ALL=C timeout -k 30s "$turn_seconds" "$runner"
     ) <<<"$snapshot" &
     child=$!
     (( cancelled == 0 )) || kill -TERM "$child" 2>/dev/null || true

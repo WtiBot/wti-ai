@@ -176,6 +176,7 @@ record starting
 #     64 = bad snapshot or unsafe setup   65 = snapshot did not assign the requested quest
 #     69 = no rootless podman             70 = the worker failed (container exited otherwise)
 #     73 = an earlier container for this worker is still running
+#     74 = cancelled, but the container could not be confirmed stopped
 #   check-in:
 #     75 = refused before anything ran (stale, missing or unconfirmed)
 #     76 = the turn was admitted and ended, but its clock-out was not confirmed
@@ -208,6 +209,7 @@ for (( n = 1; n <= max_turns; n++ )); do
         69)  result='runner refused: rootless podman unavailable' ;;
         70)  result='worker failed' ;;
         73)  result='an earlier container for this agent is still running' ;;
+        74)  result='cancelled; container could not be confirmed stopped' ;;
         75)  result='check-in refused: stale, missing or unconfirmed' ;;
         76)  result='admitted turn ended; clock-out unconfirmed' ;;
         124) result='turn hit TURN_SECONDS' ;;
