@@ -32,22 +32,43 @@ id='^[a-z0-9][a-z0-9._:-]{0,127}$'
 [[ "$agent" =~ $id && "$quest" =~ $id ]] || die 'agent and quest must be short lowercase ids'
 
 # --- Who is running this ---------------------------------------------------------------------
-# WTIBOT_ROOT is a test hook that relocates /etc and /var under a temp directory. `sudo -u`
-# resets the environment, so an ordinary `sudo -u wti-bot` run can never set it.
-root=${WTIBOT_ROOT:-}
+# No environment can relocate or relax this launcher. The test suite runs a copy in which the
+# next two lines are rewritten (a temp root, and its own uid as an extra trusted owner).
+root=''
+trusted_uid=0
 if [[ -z "$root" ]]; then
     [[ "$(id -un)" == wti-bot ]] || die 'run as: sudo -u wti-bot /usr/bin/wtibot-launch AGENT QUEST'
 fi
 conf="$root/etc/wtibot/workers/$agent.conf"
 state="$root/var/lib/wtibot"
 
+# --- Protected paths -------------------------------------------------------------------------
+# A protected path is owned by root (or, in a test copy, the test uid), is not group/world writable,
+# and every parent directory up to / is the same and not a symlink (sticky dirs like /tmp excepted).
+# So wti-bot can read and run these files but can't replace them or the directories holding them.
+trusted_owner() { [[ $1 == 0 || $1 == "$trusted_uid" ]]; }
+protected_parents() {
+    local dir=$1 owner mode
+    while [[ $dir != / ]]; do
+        dir=$(dirname -- "$dir")
+        [[ ! -L $dir ]] || return 1
+        owner=$(stat -c '%u' -- "$dir") && mode=$(stat -c '%a' -- "$dir") || return 1
+        trusted_owner "$owner" || return 1
+        (( (8#$mode & 022) == 0 || (8#$mode & 01000) != 0 )) || return 1
+    done
+}
+protected_file() {
+    local owner mode
+    [[ $1 == /* && -f $1 && ! -L $1 ]] || return 1
+    owner=$(stat -c '%u' -- "$1") && mode=$(stat -c '%a' -- "$1") || return 1
+    trusted_owner "$owner" && (( (8#$mode & 022) == 0 )) && protected_parents "$1"
+}
+protected() { [[ -x $1 ]] && protected_file "$1"; }
+
 # --- Worker settings -------------------------------------------------------------------------
 # The config is operator-owned data: parsed line by line, never sourced, so it can't run code.
-[[ -f "$conf" && ! -L "$conf" ]] || die "no worker config at $conf"
-if [[ -z "$root" ]]; then
-    [[ "$(stat -c '%U' -- "$conf")" == root ]] || die 'worker config must be owned by root'
-fi
-(( (8#$(stat -c '%a' -- "$conf") & 022) == 0 )) || die 'worker config must not be group/world writable'
+[[ -f "$conf" ]] || die "no worker config at $conf"
+protected_file "$conf" || die "worker config is not a protected file (root-owned, unwritable parents): $conf"
 
 # setting KEY -> the last KEY=value line in the config; a missing key stops the launch.
 setting() {
@@ -66,26 +87,8 @@ max_turns=$(setting MAX_TURNS)          # this launch stops after this many turn
 [[ "$max_turns" =~ ^[1-9][0-9]{0,2}$ ]] || die 'MAX_TURNS must be 1-999'
 
 # Every helper must be a protected install before anything runs, including the `host revision`
-# call below: absolute, not a symlink, owned by root, not group/world writable, inside parent
-# directories that are root-owned and not writable (sticky dirs like /tmp excepted). The same rule
-# is enforced again by check-in. WTI_WORKER_TURN_TRUSTED_UID is a test-only extra trusted owner.
-trusted_uid=${WTI_WORKER_TURN_TRUSTED_UID:-0}
-[[ "$trusted_uid" =~ ^[0-9]+$ ]] || die 'bad WTI_WORKER_TURN_TRUSTED_UID'
-trusted_owner() { [[ $1 == 0 || $1 == "$trusted_uid" ]]; }
-protected() {
-    local path=$1 owner mode
-    [[ $path == /* && -f $path && ! -L $path && -x $path ]] || return 1
-    while :; do
-        owner=$(stat -c '%u' -- "$path") && mode=$(stat -c '%a' -- "$path") || return 1
-        trusted_owner "$owner" || return 1
-        if [[ -d $path ]]; then (( (8#$mode & 022) == 0 || (8#$mode & 01000) != 0 )) || return 1
-        else (( (8#$mode & 022) == 0 )) || return 1
-        fi
-        [[ $path == / ]] && return 0
-        path=$(dirname -- "$path")
-        [[ ! -L $path ]] || return 1
-    done
-}
+# call below. check-in enforces the same rule again.
+
 for helper in "$checkin" "$host" "$runner"; do
     protected "$helper" || die "helper is not a protected install: $helper"
 done

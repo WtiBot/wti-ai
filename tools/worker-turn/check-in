@@ -33,10 +33,9 @@ uuid='^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
 # sticky directory like /tmp. The account running this gate (wti-bot) can therefore neither
 # replace a helper nor swap the directory it sits in.
 #
-# WTI_WORKER_TURN_TRUSTED_UID is a test-only override that adds the test account as a trusted
-# owner. `sudo -u wti-bot` resets the environment, so a normal launch can't carry it.
-trusted_uid=${WTI_WORKER_TURN_TRUSTED_UID:-0}
-[[ "$trusted_uid" =~ ^[0-9]+$ ]] || bad_configuration
+# Only root is a trusted owner. There is no runtime override: the test suite runs a copy of this
+# script in which the next line is rewritten to its own uid.
+trusted_uid=0
 trusted_owner() { [[ $1 == 0 || $1 == "$trusted_uid" ]]; }
 protected_dir() {
     local owner mode

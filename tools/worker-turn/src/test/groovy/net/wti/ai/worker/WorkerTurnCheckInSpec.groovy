@@ -41,6 +41,13 @@ class WorkerTurnCheckInSpec extends Specification {
         script 'runner'    // the "worker": records what it was handed
         script 'observer'  // the reporter: records one observation per turn
         file('do-not-inherit').text = 'fixture-only descriptor'
+        // The gate trusts only root-owned helpers and has no runtime override. The fixtures are
+        // owned by the test account, so the test runs a copy whose trusted_uid line names it.
+        def gate = new File('check-in').text
+        def copy = gate.replaceFirst(/(?m)^trusted_uid=0$/, "trusted_uid=$TEST_UID")
+        assert copy != gate || TEST_UID == '0'
+        file('check-in').text = copy
+        Files.setPosixFilePermissions(file('check-in').toPath(), PosixFilePermissions.fromString('rwx------'))
     }
 
     def 'a second turn sees the revised assignments and waits; a revoked quest and old message are not forwarded'() {
@@ -193,14 +200,12 @@ class WorkerTurnCheckInSpec extends Specification {
      * can prove the gate closed it. HOST_FIXTURE_SECRET stands in for host-only environment.
      */
     private Map launch(String turn, String revision, String observer = 'observer', String limit = '5') {
-        def source = new File('check-in').absolutePath
+        def source = file('check-in').path
         def command = ['/bin/bash', '-c', 'exec 3<"$1"; shift; exec "$@"', 'fixture', file('do-not-inherit').path,
                        source, file('host').path, file('runner').path, file(observer).path,
                        WORKER, RUN, turn, revision, '30', limit]
         def start = new ProcessBuilder(command).redirectErrorStream(true)
         start.environment().put('HOST_FIXTURE_SECRET', 'fixture-only secret')
-        // The fixtures are owned by the test account, so trust it as an owner (test-only override).
-        start.environment().put('WTI_WORKER_TURN_TRUSTED_UID', TEST_UID)
         def output = file("output-${turn}")
         def process = start.redirectOutput(output).start()
         try {

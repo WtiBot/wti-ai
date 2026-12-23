@@ -67,12 +67,13 @@ sudo install -d -o wti-bot -g wti-bot -m 0700 /var/lib/wtibot/creds /var/lib/wti
 sudo install -d -o wti-bot -g wti-bot -m 0755 /var/lib/wtibot/registrar /var/lib/wtibot/runs
 ```
 
-Every helper (`check-in`, `container-runner`, HOST, REPORTER) is root-owned 0755 in a root-owned directory. `wtibot-launch` and `check-in` both refuse a helper that isn't: owner root, not group/world writable, and every parent directory up to `/` root-owned and not writable. So `wti-bot` can run the helpers but can't replace them or the directory they sit in.
+Every helper (`check-in`, `container-runner`, HOST, REPORTER) and every worker config is root-owned in root-owned directories. `wtibot-launch` and `check-in` both refuse a helper that isn't: owner root, not group/world writable, and every parent directory up to `/` root-owned and not writable. So `wti-bot` can run the helpers but can't replace them or the directory they sit in.
 
 Hardening from Copilot's review (#1):
 - **Network:** the container gets `NETWORK=none` by default. If a worker needs the model API, the operator creates a podman network named `wtibot-<name>` with an egress allowlist and sets `NETWORK=wtibot-<name>`. The default bridge is never used, so mounted tokens can't be sent anywhere else.
 - **Image:** `IMAGE` must be pinned by `@sha256:` digest, and the runner uses `--pull=never`.
 - **One launch per agent:** `wtibot-launch` holds an exclusive lock per agent for the whole launch, and each run ID carries a random suffix.
+- **No test hooks in shipped scripts:** only root is trusted, and no environment variable relocates or relaxes the launcher or gate. Tests run copies with their trusted-uid and root lines rewritten.
 - **Quest binding:** the launcher writes the requested quest for the run to `/var/lib/wtibot/runs/RUN.quest`. The runner refuses a turn whose snapshot doesn't assign that quest (exit 65), and gives the worker only that quest. Rootless podman for `wti-bot` may also need subuid/subgid entries and a runtime directory; Sys verifies that on jxn-msi before James installs.
 
 Undo removes only the installed programs. It never deletes worker configs, credentials, workspaces or registrar state:
@@ -81,4 +82,4 @@ Undo removes only the installed programs. It never deletes worker configs, crede
 sudo rm -f /usr/bin/wtibot-launch /usr/lib/wtibot/check-in /usr/lib/wtibot/container-runner
 ```
 
-Smoke-tested in the cloud with a fake HOST and gate (`WTIBOT_ROOT` test hook, which sudo's environment reset removes): done after 3 turns, refused check-in gives `blocked` with nothing run, missing revision gives `blocked` with nothing run, and running without `wti-bot` is refused. Not run on jxn-msi or with podman.
+Smoke-tested in the cloud with a fake HOST and gate, using a copy of the launcher whose `root=''` line points at a temp tree (the shipped script has no environment override): done after 3 turns, refused check-in gives `blocked` with nothing run, missing revision gives `blocked` with nothing run, and running without `wti-bot` is refused. Not run on jxn-msi or with podman.
