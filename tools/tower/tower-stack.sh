@@ -42,7 +42,7 @@ step() {
 user=wti-bot
 range_size=65536
 policy_rc=/usr/sbin/policy-rc.d
-units=()
+units=() new_units=() made_policy=0
 
 # next_range FILE... -> the first start, at or above 100000 and on a 65536 boundary, past
 # every range listed in the given subuid/subgid files.
@@ -221,11 +221,13 @@ metrics() {
     if [[ $mode == --apply ]]; then
         # Until every unit is confirmed listening on 127.0.0.1 only, any failure stops and disables
         # the metrics units, so nothing is left serving (or set to start) on all addresses.
-        trap 'metrics_down; rm -f "$policy_rc"' EXIT
+        new_units=("${want[@]}")   # the package names here are also the unit names
+        trap 'metrics_down; drop_policy' EXIT
         if (( ${#want[@]} )); then
             # Keep new services from starting at install time, before they are bound to localhost.
+            # An existing policy-rc.d belongs to someone else: stop rather than replace or remove it.
             [[ ! -e $policy_rc ]] || die "$policy_rc already exists; remove or review it first."
-            printf '#!/bin/sh\nexit 101\n' > "$policy_rc"; chmod 0755 "$policy_rc"
+            printf '#!/bin/sh\nexit 101\n' > "$policy_rc"; chmod 0755 "$policy_rc"; made_policy=1
         fi
     fi
     (( ${#want[@]} == 0 )) || apt_install "${want[@]}"
@@ -237,7 +239,7 @@ metrics() {
         step 'bind cAdvisor to 127.0.0.1:8080 (systemd drop-in)' -- write_cadvisor_dropin
     fi
     [[ $mode == --apply ]] || return 0
-    rm -f "$policy_rc"
+    drop_policy
     systemctl daemon-reload
     systemctl enable "${units[@]}"
     systemctl restart "${units[@]}"
@@ -257,11 +259,19 @@ metrics() {
     fi
     trap - EXIT
 }
-# metrics_down: stop and disable whichever metrics units exist (used on any failure).
+# drop_policy: remove policy-rc.d only if this run created it.
+drop_policy() {
+    if (( made_policy )); then rm -f "$policy_rc"; made_policy=0; fi
+}
+# metrics_down (on any failure): stop the metrics units this run (re)started, and also disable the
+# ones this run newly installed. Units that were enabled before this run stay enabled.
 metrics_down() {
-    local u
+    local u n
     for u in "${units[@]}"; do
-        systemctl disable --now "$u" >/dev/null 2>&1 || true
+        systemctl stop "$u" >/dev/null 2>&1 || true
+        for n in "${new_units[@]}"; do
+            [[ $n != "$u" ]] || systemctl disable "$u" >/dev/null 2>&1 || true
+        done
     done
 }
 write_cadvisor_dropin() {
