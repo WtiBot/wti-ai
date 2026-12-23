@@ -176,6 +176,11 @@ running=$("$runtime" ps -q --filter "name=^wtibot-${worker//./\\.}-[0-9a-f]{8}\$
 (( cancelled == 0 )) || exit 143   # stopped before anything was started
 
 # Only the worker's credentials (read-only) and workspace (read-write) enter the container.
+# The worker's own output (the model transcript and its tools) never reaches check-in or the
+# launcher's logs: it goes to one new per-turn file next to the run's quest binding, created
+# exclusively (noclobber: an existing file or link refuses), and is trimmed to its last 4 MiB after.
+turnlog="$root/var/lib/wtibot/runs/$run.$turn.log"
+( set -C; : > "$turnlog" ) 2>/dev/null || exit 64
 rc=0
 "$runtime" run --rm -i \
     --name "$name" \
@@ -186,11 +191,14 @@ rc=0
     -v "$creds:/run/wtibot/creds:ro" \
     -v "$work:/work:rw" -w /work \
     -e WTIBOT_WORKER="$worker" -e WTIBOT_TURN="$turn" \
-    "$image" <<<"$snapshot" &
+    "$image" <<<"$snapshot" >> "$turnlog" 2>&1 &
 client=$!
 (( cancelled == 0 )) || cancel   # a signal arrived before the client's pid was known
 wait "$client" || rc=$?
 client=
+if (( $(stat -c %s -- "$turnlog" 2>/dev/null || echo 0) > 4194304 )); then
+    tail -c 4194304 -- "$turnlog" > "$turnlog.tail" 2>/dev/null && mv -f -- "$turnlog.tail" "$turnlog" || true
+fi
 # The client can exit (or fail) while its container keeps running, so confirm the container is gone
 # before reporting any result; if it isn't, stop it, and if that can't be confirmed, report 74.
 if ! gone; then

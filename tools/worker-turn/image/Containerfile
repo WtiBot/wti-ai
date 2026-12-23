@@ -6,12 +6,15 @@
 # then pin each in the worker's conf by digest:
 #   podman image inspect --format '{{.Digest}}' localhost/wtibot-worker-claude   -> IMAGE=...@sha256:...
 #
-# Every download is pinned: the base by digest, Node by SHA-256, each CLI by its package-lock.json's
-# sha512 integrity (npm ci), Temurin by Adoptium's signed apt repository with the key fingerprint
-# pinned (fails closed). No credential, token or key is baked in: the runner mounts the worker's own
+# Pinned: the base by digest, Node by SHA-256, each CLI by its package-lock.json's sha512 integrity
+# (npm ci). Signed but not version-pinned: Ubuntu's and Adoptium's apt packages (Adoptium's key
+# fingerprint is pinned and fails closed); the resolved set is recorded in /usr/share/wtibot/packages.txt. No credential, token or key is baked in: the runner mounts the worker's own
 # credentials read-only at /run/wtibot/creds for each turn.
 
 ARG UBUNTU=docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+# JDK=temurin (default): Temurin 17 from Adoptium. JDK=ubuntu: Ubuntu's OpenJDK 17, only for test builds
+# where packages.adoptium.net can't be reached.
+ARG JDK=temurin
 
 # --- Node, checked against its pinned SHA-256 ---------------------------------------------------------
 FROM ${UBUNTU} AS node
@@ -58,34 +61,40 @@ RUN set -eu; \
     test "$(gpg --batch --with-colons --list-keys | awk -F: '$1 == "fpr" { print $10 }' | sort -u)" = "${ADOPTIUM_FPR}"; \
     gpg --batch --export "${ADOPTIUM_FPR}" > /adoptium.gpg
 
-# --- Shared base: Ubuntu, Temurin 17, git, tini, the entry point and the worker laws ---------------------
-FROM ${UBUNTU} AS base
-# JDK=temurin (default) installs Temurin 17 from Adoptium. JDK=ubuntu installs Ubuntu's own OpenJDK 17
-# instead, only for test builds where packages.adoptium.net can't be reached.
-ARG JDK=temurin
+# --- The JDK: Temurin 17 (default) or, for test builds that can't reach Adoptium, Ubuntu's OpenJDK 17 ----
+# Separate stages, so a JDK=ubuntu build never needs the Adoptium key stage.
+FROM ${UBUNTU} AS jdk-temurin
 COPY --from=adoptium-key /adoptium.gpg /etc/apt/keyrings/adoptium.gpg
 RUN set -eu; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates libatomic1 tini git jq ripgrep; \
-    case "${JDK}" in \
-      temurin) \
-        chmod 0644 /etc/apt/keyrings/adoptium.gpg; \
-        . /etc/os-release; \
-        echo "deb [signed-by=/etc/apt/keyrings/adoptium.gpg] https://packages.adoptium.net/artifactory/deb ${VERSION_CODENAME} main" \
-          > /etc/apt/sources.list.d/adoptium.list; \
-        apt-get update; \
-        apt-get install -y --no-install-recommends temurin-17-jdk ;; \
-      ubuntu) rm -f /etc/apt/keyrings/adoptium.gpg; apt-get install -y --no-install-recommends openjdk-17-jdk-headless ;; \
-      *) echo "JDK must be temurin or ubuntu" >&2; exit 1 ;; \
-    esac; \
+    chmod 0644 /etc/apt/keyrings/adoptium.gpg; \
+    . /etc/os-release; \
+    echo "deb [signed-by=/etc/apt/keyrings/adoptium.gpg] https://packages.adoptium.net/artifactory/deb ${VERSION_CODENAME} main" \
+      > /etc/apt/sources.list.d/adoptium.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends temurin-17-jdk; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin
+
+FROM ${UBUNTU} AS jdk-ubuntu
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates libatomic1 tini git jq ripgrep openjdk-17-jdk-headless; \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin
+
+# --- Shared base: the JDK stage, Node, the entry point and the worker laws ---------------------------------
+FROM jdk-${JDK} AS base
 COPY --from=node /opt/node /opt/node
 COPY worker-laws.md /usr/share/wtibot/worker-laws.md
 COPY wtibot-worker /usr/local/bin/wtibot-worker
 # All of it root-owned and read-only to the worker. The runner also mounts the root read-only and runs
 # the container as wti-bot's own uid (--userns=keep-id --user UID:GID); USER below is only the default
 # for any other runtime, so the image never starts as root by accident.
-RUN chmod 0755 /usr/local/bin/wtibot-worker && chmod 0644 /usr/share/wtibot/worker-laws.md && java -version && git --version
+# The resolved package set is recorded in the image (apt repositories move, so a rebuild can differ):
+# compare /usr/share/wtibot/packages.txt between builds before pinning a new digest.
+RUN chmod 0755 /usr/local/bin/wtibot-worker && chmod 0644 /usr/share/wtibot/worker-laws.md && \
+    dpkg-query -W -f '${Package}=${Version}\n' | sort > /usr/share/wtibot/packages.txt && \
+    java -version && git --version
 ENV PATH=/usr/local/bin:/opt/node/bin:/usr/bin:/bin \
     LANG=C.UTF-8
 USER 65534:65534

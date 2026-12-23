@@ -219,6 +219,31 @@ class ContainerRunnerSpec extends Specification {
         file('root/podman-state/env').readLines().toSet() == [home + ' ' + file("root/run/user/$uid").path].toSet()
     }
 
+    def 'the worker\'s output goes to its per-turn log, never to the runner\'s own output'() {
+        when:
+        def result = run()
+
+        then:
+        result.code == 10
+        !result.output.contains('worker transcript line')
+        !result.output.contains('worker stderr line')
+        file("root/var/lib/wtibot/runs/${RUN}.${TURN}.log").text.contains('worker transcript line')
+        file("root/var/lib/wtibot/runs/${RUN}.${TURN}.log").text.contains('worker stderr line')
+    }
+
+    def 'an existing per-turn log or link refuses (64) and podman never runs'() {
+        given:
+        Files.createSymbolicLink(file("root/var/lib/wtibot/runs/${RUN}.${TURN}.log").toPath(), file('elsewhere').toPath())
+
+        when:
+        def result = run()
+
+        then:
+        result.code == 64
+        !calls().any { it.startsWith('run ') }
+        !file('elsewhere').exists()
+    }
+
     def 'without its own 0700 runtime folder the runner refuses (69) and podman is never called'() {
         given:
         def runtimeDir = file("root/run/user/${['id', '-u'].execute().text.trim()}")
