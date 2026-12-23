@@ -349,6 +349,10 @@ as_ci() {
 subids() {
     say '== 2. subuid/subgid range'
     local start end args=()
+    # Read and changed as root, so /etc and both files must be real, root-only and ACL-free first.
+    [[ -d /etc && ! -L /etc ]] || die '/etc is missing or a symlink; review it by hand.'
+    root_only /etc
+    no_link /etc/subuid; no_link /etc/subgid
     start=$(next_range /etc/subuid /etc/subgid)
     end=$((start + range_size - 1))
     if [[ -f /etc/subuid ]] && has_range /etc/subuid; then say "ok: $user has a subuid range"
