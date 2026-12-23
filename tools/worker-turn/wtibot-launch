@@ -177,10 +177,10 @@ if [[ -e "$registrar" || -L "$registrar" ]]; then
         elif (.state | type) != "string"
              or ([.state] | inside(["starting", "checking-in", "working", "done", "blocked", "stopped"]) | not)
         then error("unknown state")
-        elif (.turn | type) != "string" or (.detail // "" | type) != "string" then error("bad turn or detail")
+        elif (.turn | type) != "string" or (.detail | type) != "string" then error("bad turn or detail")
         elif .state == "checking-in" and .turn == "" then error("checking-in without a turn")
-        elif (.state == "checking-in" or (.detail // "" | test("interrupted|clock-out unconfirmed|admission unconfirmed|could not be confirmed stopped")))
-           and (.turn // "") != ""
+        elif (.state == "checking-in" or (.detail | test("interrupted|clock-out unconfirmed|admission unconfirmed|could not be confirmed stopped")))
+           and .turn != ""
         then {runId, turn, state, detail, updatedAt}
         else (.unresolved // null)
              | if . == null or (type == "object" and (.turn | type) == "string" and .turn != "") then .

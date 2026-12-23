@@ -175,6 +175,7 @@ MAX_TURNS=3
         'empty turn'  | '{"state":"checking-in","turn":""}'
         'partial'     | '{"state":"done","turn":"t"}'
         'other agent' | '{"version":1,"agent":"agent-two","quest":"q","runId":"r","pid":1,"state":"done","turn":"t","detail":"","startedAt":"a","updatedAt":"b","unresolved":null}'
+        'null detail' | '{"version":1,"agent":"agent-one","quest":"q","runId":"r","pid":1,"state":"working","turn":"t","detail":null,"startedAt":"a","updatedAt":"b","unresolved":null}'
         'bad carry 2' | '{"version":1,"agent":"agent-one","quest":"q","runId":"r","pid":1,"state":"done","turn":"t","detail":"","startedAt":"a","updatedAt":"b","unresolved":{"turn":"x"}}'
     }
 
