@@ -1,15 +1,29 @@
 /* SPDX-License-Identifier: EPL-2.0 */
+package net.wti.ai.worker
+
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import spock.lang.Requires
 import spock.lang.Specification
 import spock.lang.TempDir
+import spock.lang.Timeout
 
 import java.nio.file.Path
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 import java.time.Instant
+import java.util.concurrent.TimeUnit
 
+/**
+ * Drives the real {@code tools/worker-turn/check-in} script against fake HOST, RUNNER and REPORTER
+ * scripts (loaded from {@code src/test/resources/net/wti/ai/worker/fixtures}). Each fake writes what
+ * it saw into the temp directory, so a test can assert exactly which turns were admitted, run,
+ * closed and reported. Marker files ({@code reject-admit}, {@code reject-close}, {@code reject-report},
+ * {@code deadline}) make a fake fail on purpose.
+ *
+ * Every feature shells out, so the class timeout guards against a script that hangs.
+ */
+@Timeout(value = 60, unit = TimeUnit.SECONDS)
 class WorkerTurnCheckInSpec extends Specification {
     @TempDir Path dir
     static final String WORKER = 'worker-one'
@@ -20,49 +34,11 @@ class WorkerTurnCheckInSpec extends Specification {
     static final String TURN_B = '41000000-0000-4000-8000-000000000002'
     static final String TURN_BLOCK = '41000000-0000-4000-8000-000000000003'
 
+    /** Installs the three fakes the gate needs, plus a file the gate must not let the runner inherit. */
     def setup() {
-        script 'host', '''
-          #!/bin/bash
-          set -euo pipefail
-          d=$(dirname "$0")
-          case "$1" in
-            snapshot)
-              cat "$d/snapshot.json"
-              ;;
-            admit)
-              snapshot=$(cat)
-              digest=$(printf '%s' "$snapshot" | sha256sum | cut -d ' ' -f 1)
-              test "$digest" = "$6"
-              [[ ! -e "$d/reject-admit" ]]
-              test "$(jq -c . "$d/snapshot.json")" = "$snapshot"
-              # The fixture's successful compare/admit is the only lastSeen writer.
-              printf '%s %s\\n' "$4" "$5" >> "$d/admitted"
-              jq -n --arg w "$2" --arg r "$3" --arg t "$4" --arg rev "$5" --arg hash "$6" \\
-                  '{workerId:$w,runId:$r,turnId:$t,revision:$rev,snapshotSha256:$hash,admitted:true}'
-              ;;
-            clock-out)
-              [[ ! -e "$d/reject-close" ]]
-              printf '%s %s\\n' "$4" "$6" >> "$d/closed"
-              ;;
-            *) exit 2;;
-          esac
-        '''
-        script 'runner', '''
-          #!/bin/bash
-          set -euo pipefail
-          d=$(dirname "$0")
-          [[ ! -v HOST_FIXTURE_SECRET && ! -v WTI_TEST_LOG_MCP && ! -e /proc/$$/fd/3 ]]
-          jq -c . >> "$d/delivered"
-          if [[ -e "$d/deadline" ]]; then exec sleep 8; fi
-        '''
-        script 'observer', '''
-          #!/bin/bash
-          set -euo pipefail
-          d=$(dirname "$0")
-          IFS= read -r report
-          printf '%s %s\\n' "$1" "$report" >> "$d/observed"
-          [[ ! -e "$d/reject-report" ]]
-        '''
+        script 'host'      // serves snapshot.json; records admitted/closed turns
+        script 'runner'    // the "worker": records what it was handed
+        script 'observer'  // the reporter: records one observation per turn
         file('do-not-inherit').text = 'fixture-only descriptor'
     }
 
@@ -166,34 +142,8 @@ class WorkerTurnCheckInSpec extends Specification {
         assert file('synthetic-token').setReadable(true, true)
         assert file('synthetic-token').setWritable(false, false)
         assert file('synthetic-token').setWritable(true, true)
-        script 'curl', '''
-          #!/bin/bash
-          set -euo pipefail
-          d=$(dirname "$0")
-          [[ "${!#}" == https://127.0.0.1:43111/model/note-report-log ]]
-          mapfile -t wire
-          [[ "${#wire[@]}" -eq 8 && "${wire[4]}" == 0 && "${#wire[7]}" -lt 160 ]]
-          printf '%s\\t%s\\n' "${wire[5]}" "${wire[7]}" >> "$d/mcp-observed"
-          printf '9\\n200\\n%s\\n\\nLQ-MCP' "${wire[5]}"
-        '''
-        script 'mcp-observer', '''
-          #!/bin/bash
-          set -euo pipefail
-          d=$(dirname "$0")
-          IFS= read -r report
-          export PATH="$d:/usr/bin:/bin"
-          result=$(
-            {
-              printf '%s\\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' \\
-                  '{"jsonrpc":"2.0","method":"notifications/initialized"}'
-              jq -cn --arg op "$1" --arg msg "$report" \\
-                '{jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"record_log_report",arguments:{operationId:$op,text:$msg}}}'
-            } | "$WTI_TEST_LOG_MCP" https://127.0.0.1:43111 "$d/fixture-ca" fixture-owner fixture-namespace \\
-                    fixture-root fixture-member 42000000-0000-4000-8000-000000000001 3<"$d/synthetic-token"
-          )
-          jq -se --arg op "$1" 'length == 2 and (.[1].result | .isError == false and
-              (.content[0].text|fromjson|.operationId == $op and .revision == "9"))' <<<"$result" >/dev/null
-        '''
+        script 'curl'          // fake transport: answers like the report endpoint
+        script 'mcp-observer'  // drives the real log-mcp runner with the fake curl on PATH
         snapshot(TURN_A, REV_A, 'quest-old', 'old message')
 
         when:
@@ -215,6 +165,10 @@ class WorkerTurnCheckInSpec extends Specification {
         lines('admitted').size() == 2
     }
 
+    /**
+     * Runs one gate turn. File descriptor 3 is opened on {@code do-not-inherit} first, so the runner
+     * can prove the gate closed it. HOST_FIXTURE_SECRET stands in for host-only environment.
+     */
     private Map launch(String turn, String revision, String observer = 'observer', String limit = '5') {
         def source = new File('check-in').absolutePath
         def command = ['/bin/bash', '-c', 'exec 3<"$1"; shift; exec "$@"', 'fixture', file('do-not-inherit').path,
@@ -223,10 +177,11 @@ class WorkerTurnCheckInSpec extends Specification {
         def start = new ProcessBuilder(command).redirectErrorStream(true)
         start.environment().put('HOST_FIXTURE_SECRET', 'fixture-only secret')
         def process = start.start()
-        assert process.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)
+        assert process.waitFor(15, TimeUnit.SECONDS)
         [code: process.exitValue(), output: process.inputStream.getText('UTF-8')]
     }
 
+    /** A complete, fresh snapshot for one worker with one message, assignment and waiting reason. */
     private Map snap(String turn, String revision, String quest, String message) {
         [version: 1, workerId: WORKER, runId: RUN, turnId: turn, revision: revision,
          checkedAt: Instant.now().epochSecond,
@@ -236,12 +191,18 @@ class WorkerTurnCheckInSpec extends Specification {
     }
 
     private void snapshot(String turn, String revision, String quest, String message) { store(snap(turn, revision, quest, message)) }
+    /** The fake HOST serves whatever was stored last. */
     private void store(Map snapshot) { file('snapshot.json').text = JsonOutput.toJson(snapshot) }
+    /** Snapshots the fake runner actually received, one per admitted turn. */
     private List delivered() { lines('delivered').collect { new JsonSlurper().parseText(it) } }
     private List<String> lines(String name) { file(name).exists() ? file(name).readLines('UTF-8') : [] }
     private File file(String name) { dir.resolve(name).toFile() }
-    private void script(String name, String source) {
-        file(name).text = source.stripIndent().trim() + '\n'
+
+    /** Copies a fixture script from test resources into the temp directory as an owner-only executable. */
+    private void script(String name) {
+        def resource = getClass().getResource("fixtures/$name")
+        assert resource : "missing fixture script $name"
+        file(name).text = resource.getText('UTF-8')
         Files.setPosixFilePermissions(file(name).toPath(), PosixFilePermissions.fromString('rwx------'))
     }
 }

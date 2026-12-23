@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: EPL-2.0
 # RUNNER for check-in: start the worker's container for one admitted turn.
 # The gate invokes this with no arguments, an empty environment and the validated snapshot on stdin.
-# DRAFT (Dooit, WORKER-STATUS-01 01.8): Sys owns review; see README "wtibot-launch".
+# It reads the worker id from the snapshot, looks up that worker's root-owned config for the image,
+# and starts one container with only that worker's credentials (read-only) and workspace mounted.
+# Exit 64 = bad snapshot or missing setup; 69 = no rootless podman.
+# DRAFT (Dooit, WORKER-STATUS-01 01.8); Sys owns review. See README "wtibot-launch".
 set +x
 set -euo pipefail
 export PATH=/usr/bin:/bin LC_ALL=C
@@ -19,8 +22,14 @@ setting() { sed -n "s/^$1=//p" -- "$conf" | tail -n 1; }
 image=$(setting IMAGE)
 [[ -n "$image" ]] || exit 64
 
-creds="/var/lib/wtibot/creds/$worker"     # wti-bot 0700: WtiBot token, Engineering reporter seat
-work="/var/lib/wtibot/work/$worker"       # the worker's own worktree(s)
+# Both directories are prepared by the operator (James) once per worker, before the first launch,
+# as described in README "Prepare a worker". This script never creates or fills them.
+#   creds: wti-bot 0700. Only this worker's least-privilege secrets: its Engineering-only log-mcp
+#          reporter seat and, if the quest needs it, a repo-scoped token. Never a general-purpose
+#          GitHub credential.
+#   work:  wti-bot 0700. The worker's own checkout/worktree for its quest.
+creds="/var/lib/wtibot/creds/$worker"
+work="/var/lib/wtibot/work/$worker"
 [[ -d "$creds" && -d "$work" ]] || exit 64
 
 # Rootless podman runs as wti-bot itself; docker group membership would be root-equivalent.

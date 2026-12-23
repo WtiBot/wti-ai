@@ -1,0 +1,7 @@
+#!/bin/bash
+# Fake REPORTER. Records one observation line per turn; fails on purpose with reject-report.
+set -euo pipefail
+d=$(dirname "$0")
+IFS= read -r report
+printf '%s %s\n' "$1" "$report" >> "$d/observed"
+[[ ! -e "$d/reject-report" ]]

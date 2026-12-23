@@ -1,8 +1,21 @@
 #!/bin/bash
 # SPDX-License-Identifier: EPL-2.0
-# Start one contained worker as wti-bot and run its turns through the check-in gate.
+#
+# wtibot-launch: start one contained worker as wti-bot and run its turns through the check-in gate.
+#
 #   sudo -u wti-bot /usr/bin/wtibot-launch AGENT QUEST
-# DRAFT (Dooit, WORKER-STATUS-01 01.8): Sys owns review; see README "wtibot-launch".
+#
+# What it does, per turn:
+#   1. Ask HOST for the current authority revision (no revision -> blocked, nothing runs).
+#   2. Run `check-in`, which validates a fresh snapshot, admits the turn, starts RUNNER
+#      (the container) with the snapshot on stdin, and clocks the turn out.
+#   3. Record the result in the registrar file the app reads, then loop or stop.
+#
+# Files it reads or writes (see README "wtibot-launch" for who prepares each one):
+#   /etc/wtibot/workers/AGENT.conf     operator-written settings, root-owned
+#   /var/lib/wtibot/registrar/AGENT.json  live state for the app's worker registrar
+#
+# DRAFT (Dooit, WORKER-STATUS-01 01.8); Sys owns review.
 set +x
 set -euo pipefail
 export PATH=/usr/bin:/bin LC_ALL=C
@@ -10,13 +23,17 @@ umask 077
 
 usage() { printf '%s\n' 'Usage: wtibot-launch AGENT QUEST'; }
 die() { printf 'wtibot-launch: %s\n' "$1" >&2; exit "${2:-2}"; }
+
+# --- Arguments -------------------------------------------------------------------------------
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
 (( $# == 2 )) || { usage >&2; exit 2; }
 agent=$1 quest=$2
 id='^[a-z0-9][a-z0-9._:-]{0,127}$'
 [[ "$agent" =~ $id && "$quest" =~ $id ]] || die 'agent and quest must be short lowercase ids'
 
-# Test hook only: sudo resets the environment, so a normal `sudo -u wti-bot` run ignores it.
+# --- Who is running this ---------------------------------------------------------------------
+# WTIBOT_ROOT is a test hook that relocates /etc and /var under a temp directory. `sudo -u`
+# resets the environment, so an ordinary `sudo -u wti-bot` run can never set it.
 root=${WTIBOT_ROOT:-}
 if [[ -z "$root" ]]; then
     [[ "$(id -un)" == wti-bot ]] || die 'run as: sudo -u wti-bot /usr/bin/wtibot-launch AGENT QUEST'
@@ -24,28 +41,40 @@ fi
 conf="$root/etc/wtibot/workers/$agent.conf"
 state="$root/var/lib/wtibot"
 
-# The worker config is operator-owned data. It is parsed, never sourced.
+# --- Worker settings -------------------------------------------------------------------------
+# The config is operator-owned data: parsed line by line, never sourced, so it can't run code.
 [[ -f "$conf" && ! -L "$conf" ]] || die "no worker config at $conf"
 if [[ -z "$root" ]]; then
     [[ "$(stat -c '%U' -- "$conf")" == root ]] || die 'worker config must be owned by root'
 fi
 (( (8#$(stat -c '%a' -- "$conf") & 022) == 0 )) || die 'worker config must not be group/world writable'
+
+# setting KEY -> the last KEY=value line in the config; a missing key stops the launch.
 setting() {
     local value
     value=$(sed -n "s/^$1=//p" -- "$conf" | tail -n 1)
     [[ -n "$value" ]] || die "worker config lacks $1"
     printf '%s' "$value"
 }
-checkin=$(setting CHECKIN) host=$(setting HOST) runner=$(setting RUNNER) reporter=$(setting REPORTER)
-max_age=$(setting MAX_AGE_SECONDS) turn_seconds=$(setting TURN_SECONDS) max_turns=$(setting MAX_TURNS)
+checkin=$(setting CHECKIN)              # the gate script
+host=$(setting HOST)                    # adapter to the Engineering assignments and inbox
+runner=$(setting RUNNER)                # container-runner
+reporter=$(setting REPORTER)            # log-mcp reporter for this worker, or "-" for none
+max_age=$(setting MAX_AGE_SECONDS)      # freshest snapshot the gate accepts
+turn_seconds=$(setting TURN_SECONDS)    # hard deadline per turn
+max_turns=$(setting MAX_TURNS)          # this launch stops after this many turns
 [[ "$max_turns" =~ ^[1-9][0-9]{0,2}$ ]] || die 'MAX_TURNS must be 1-999'
 [[ -x "$checkin" && -x "$host" ]] || die 'CHECKIN and HOST must be executables'
+# check-in itself re-checks HOST, RUNNER and REPORTER ownership and modes before using them.
 
+# --- Registrar record ------------------------------------------------------------------------
 run="$agent-$quest-$(date -u +%Y%m%dT%H%M%SZ)"
 registrar="$state/registrar/$agent.json"
+started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 mkdir -p -- "$state/registrar"
 
-# One registrar record per agent, replaced atomically; the app's live registrar reads these.
+# record STATE [TURN] [DETAIL] -> replace this agent's registrar file atomically (write, then rename).
+# States: starting, checking-in, working, done, blocked, stopped.
 record() {
     local tmp
     tmp=$(mktemp -- "$registrar.XXXXXX")
@@ -57,12 +86,13 @@ record() {
     chmod 644 -- "$tmp"   # the app's registrar view reads it; it holds no secrets
     mv -f -- "$tmp" "$registrar"
 }
-started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 trap 'record stopped "" "launcher interrupted"; exit 130' INT TERM
 record starting
 
-# Runner exit codes, set by the container entry point:
-#   0 = turn closed, more work;  10 = quest done or handed off;  11 = blocked on someone else.
+# --- Turn loop -------------------------------------------------------------------------------
+# Exit codes from check-in (75) and from the worker's container entry point (others):
+#    0 = turn closed, more work     10 = quest done or handed off
+#   11 = worker is blocked          75 = check-in refused (stale, missing or unconfirmed)
 for (( n = 1; n <= max_turns; n++ )); do
     # The host names the current authoritative revision; the gate checks the snapshot against it.
     if ! revision=$(timeout -k 1s 5s "$host" revision "$agent" "$run" 2>/dev/null) \
@@ -72,15 +102,17 @@ for (( n = 1; n <= max_turns; n++ )); do
     fi
     turn=$(cat /proc/sys/kernel/random/uuid)
     record checking-in "$turn"
+
     rc=0
     "$checkin" "$host" "$runner" "$reporter" "$agent" "$run" "$turn" "$revision" \
         "$max_age" "$turn_seconds" || rc=$?
+
     case $rc in
-        0) record working "$turn" "turn $n closed" ;;
+        0)  record working "$turn" "turn $n closed" ;;
         10) record done "$turn" 'quest done or handed off'; exit 0 ;;
         11) record blocked "$turn" 'worker reported blocked'; exit 0 ;;
         75) record blocked "$turn" 'check-in refused: stale, missing or unconfirmed'; exit 75 ;;
-        *) record stopped "$turn" "turn exited $rc"; exit "$rc" ;;
+        *)  record stopped "$turn" "turn exited $rc"; exit "$rc" ;;
     esac
 done
 record stopped "" "reached MAX_TURNS=$max_turns"

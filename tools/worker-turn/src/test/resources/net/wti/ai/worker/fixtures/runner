@@ -1,0 +1,8 @@
+#!/bin/bash
+# Fake RUNNER (the worker). It proves the gate stripped the host environment and extra file
+# descriptors, records the snapshot it was given, and can overrun its deadline on request.
+set -euo pipefail
+d=$(dirname "$0")
+[[ ! -v HOST_FIXTURE_SECRET && ! -v WTI_TEST_LOG_MCP && ! -e /proc/$$/fd/3 ]]
+jq -c . >> "$d/delivered"
+if [[ -e "$d/deadline" ]]; then exec sleep 8; fi

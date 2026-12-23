@@ -23,7 +23,7 @@ Host contract:
 - RUNNER gets the validated snapshot on stdin before the model can run; the environment contains no host credentials. Treat snapshot text as data. The host gets `clock-out WORKER RUN TURN REVISION EXIT_CODE` when the bounded runner returns or is terminated by its deadline. Unconfirmed close is a visible block. Host-side leases/recovery must cover host crashes; this script does not run a heartbeat or infer completion from a worker report.
 - Optional REPORTER receives TURN as argument and one concise observation line on stdin, independent of admission and lastSeen. A per-turn operation ID enables exact retry on the existing Log tool. Logging failure does not admit or undo a turn. A reporter must never broaden the worker's scope.
 
-The isolated Spock tests prove an A-to-B revision change with the revoked task and old message excluded, stale/missing/foreign input blocked without execution or lastSeen, admission and lifecycle/report failures kept distinct, host environment/extra FD not passed, and bounded runner deadlines. Run `gradle -p tools/worker-turn test`. An optional test with `WTI_TEST_LOG_MCP` set to the absolute path of an already verified local Log MCP runner uses a fake transport exclusively: no live server or grant. Production still needs a separately reviewed host implementation with a verified own-assignment/inbox read, atomic admission and isolation. Do not install or use the fixtures as a production launcher.
+The isolated Spock tests prove an A-to-B revision change with the revoked task and old message excluded, stale/missing/foreign input blocked without execution or lastSeen, admission and lifecycle/report failures kept distinct, host environment/extra FD not passed, and bounded runner deadlines. Run `gradle -p tools/worker-turn test`. The spec is `net.wti.ai.worker.WorkerTurnCheckInSpec`; its fake host, runner and reporter scripts are plain files under `src/test/resources/net/wti/ai/worker/fixtures/`. An optional test with `WTI_TEST_LOG_MCP` set to the absolute path of an already verified local Log MCP runner uses a fake transport exclusively: no live server or grant. Production still needs a separately reviewed host implementation with a verified own-assignment/inbox read, atomic admission and isolation. Do not install or use the fixtures as a production launcher.
 
 ## wtibot-launch (DRAFT, WORKER-STATUS-01 01.8)
 
@@ -46,7 +46,17 @@ TURN_SECONDS=1800
 MAX_TURNS=20
 ```
 
-Install (James runs these from a checkout of this branch, once the HOST adapter exists; no sudoers change is needed because he runs `sudo -u wti-bot` himself):
+### Prepare a worker (operator, once per worker)
+
+James prepares each worker before its first launch. Nothing in these scripts creates credentials.
+
+- `/etc/wtibot/workers/AGENT.conf`: root-owned, 0644, settings as above.
+- `/var/lib/wtibot/creds/AGENT/`: `wti-bot` 0700. Only that worker's least-privilege secrets: its Engineering-only `log-mcp` reporter seat and, if needed, a repo-scoped token. Never a general-purpose GitHub credential.
+- `/var/lib/wtibot/work/AGENT/`: `wti-bot` 0700. The worker's checkout for its quest.
+
+### Install (not yet approved: wait for Sys's review and the HOST adapter)
+
+James runs `sudo -u wti-bot` himself, so no sudoers change is needed.
 
 ```
 sudo install -d -o root -g root -m 0755 /usr/lib/wtibot /etc/wtibot /etc/wtibot/workers
@@ -58,6 +68,10 @@ sudo install -d -o wti-bot -g wti-bot -m 0755 /var/lib/wtibot/registrar
 
 `check-in` requires HOST and RUNNER to be owned by the account that runs it (`wti-bot`) and not group/world writable, so those two are `wti-bot`-owned 0755 inside a root-owned directory. Rootless podman for `wti-bot` may also need subuid/subgid entries and a runtime directory; Sys verifies that on jxn-msi before James installs.
 
-Undo, all of it: `sudo rm -f /usr/bin/wtibot-launch && sudo rm -rf /usr/lib/wtibot /etc/wtibot /var/lib/wtibot`
+Undo removes only the installed programs. It never deletes worker configs, credentials, workspaces or registrar state:
+
+```
+sudo rm -f /usr/bin/wtibot-launch /usr/lib/wtibot/check-in /usr/lib/wtibot/container-runner
+```
 
 Smoke-tested in the cloud with a fake HOST and gate (`WTIBOT_ROOT` test hook, which sudo's environment reset removes): done after 3 turns, refused check-in gives `blocked` with nothing run, missing revision gives `blocked` with nothing run, and running without `wti-bot` is refused. Not run on jxn-msi or with podman.

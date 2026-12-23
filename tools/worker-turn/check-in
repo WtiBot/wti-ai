@@ -12,6 +12,14 @@ usage() {
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
 if (( $# != 9 )); then usage >&2; exit 2; fi
 host=$1 runner=$2 reporter=$3 worker=$4 run=$5 turn=$6 revision=$7 max_age=$8 turn_seconds=$9
+
+# Argument checks. Every value below reaches the host and the runner, so refuse anything that is not
+# exactly the expected shape before doing any work:
+#   worker, run    short lowercase ids (they name files and records on the host)
+#   turn           a UUID chosen by the launcher for this one turn
+#   revision       the 40-hex authority revision the snapshot must match
+#   max_age        how old (seconds, at most 300) a snapshot may be and still admit a turn
+#   turn_seconds   the hard deadline for the runner (at most 2 hours)
 id='^[a-z0-9][a-z0-9._:-]{0,127}$'
 uuid='^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
 [[ "$worker" =~ $id && "$run" =~ $id && "$turn" =~ $uuid && "$revision" =~ ^[a-f0-9]{40}$ \
@@ -19,6 +27,9 @@ uuid='^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
 (( max_age <= 300 && turn_seconds <= 7200 )) || exit 2
 
 # Executables are part of a protected host installation, not in a worker's worktree.
+# A path passes only if it is absolute, a regular file (not a symlink), owned by the account running
+# this gate, executable, and not writable by group or others. So a worker can't swap in its own host,
+# runner or reporter, even if it can write to its workspace.
 executable() {
     [[ $1 == /* && -f $1 && ! -L $1 && -O $1 && -x $1 ]] || return 1
     local mode
@@ -28,6 +39,8 @@ executable() {
 executable "$host" && executable "$runner" || bad_configuration
 [[ "$reporter" == - ]] || executable "$reporter" || bad_configuration
 
+# One short status line per turn: printed to stderr, and sent to the optional reporter (log-mcp).
+# A failed report is noted but never changes whether the turn was admitted or closed.
 observation() {
     local line="Worker $worker turn $turn: $1"
     printf '%s\n' "$line" >&2
@@ -36,7 +49,9 @@ observation() {
         printf '%s\n' 'Turn observation was not confirmed; admission did not depend on logging.' >&2
     fi
 }
+# Exit 75 means "blocked before the worker ran"; the launcher shows that as a blocked turn.
 blocked() { observation "$1"; exit 75; }
+# Every host call is bounded, so a hung host blocks the turn instead of hanging it.
 call_host() { timeout -k 1s 3s "$host" "$@" 2>/dev/null; }
 
 # Snapshot is read-only. Only the subsequent compare-and-admit may reset lastSeen.
@@ -45,6 +60,10 @@ if ! raw=$(call_host snapshot "$worker" "$run" "$turn" "$revision" | head -c 262
     blocked 'blocked: check-in unavailable'
 fi
 now=$(date +%s)
+# Validate the snapshot with jq. It must be exactly one object for this worker, run, turn and revision,
+# checked within max_age seconds, and every message, assignment and waiting reason must belong to this
+# worker. A waiting reason must point at one of this worker's current assignments, so a revoked quest
+# can't sneak back in. Anything else blocks the turn.
 if ! snapshot=$(jq -cse \
     --arg worker "$worker" --arg run "$run" --arg turn "$turn" --arg rev "$revision" --arg id "$id" \
     --argjson now "$now" --argjson max "$max_age" '
