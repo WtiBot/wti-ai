@@ -48,11 +48,38 @@ echo 'PASS wrong hosted config ID refused'
 printf X >> "image/$l"
 if "$d/guest-stage.sh" verify-image image "$img" "$id" >/dev/null 2>&1; then exit 1; fi
 echo 'PASS damaged layer refused'
-"$d/proxy-link.sh" link aabbccdd 10.44.55.1 10.44.55.2 3128
+cat > pins <<'PINS'
+checkout github.com 11.22.33.10
+api api.github.com 11.22.33.11
+action codeload.github.com 11.22.33.12
+results results-receiver.actions.githubusercontent.com 11.22.33.13
+PINS
+echo 11.22.33.99/32 > site
+render() { "$d/proxy-link.sh" "$1" aabbccdd 10.44.55.1 10.44.55.2 3128 peer up "$2" site "$3"; }
+reject() { if render bad "$1" "$2" >/dev/null 2>&1; then exit 1; fi; [[ ! -e bad ]]; }
+render stage pins probe
+reject pins job
+echo 'control regional-fixture.actions.githubusercontent.com 11.22.33.14' >> pins
+reject pins job
+echo 'blob fixtureonly.blob.core.windows.net 11.22.33.15' >> pins
+render link pins job
+cmp pins link/reviewed-hosts.txt
 grep -Fq 'ct state established ct direction reply' link/link.nft
 grep -Fq 'http_access deny !github' link/squid.conf
-! grep -Eq '<forward|<ip[ >]|<dhcp|default' link/network.xml
+if grep -Eq '<forward|<ip[ >]|<dhcp|default' link/network.xml; then exit 1; fi
+if grep -Eq '(^|[[:space:]])[.*]+(actions\.githubusercontent\.com|blob\.core\.windows\.net)' link/squid.conf; then exit 1; fi
+for value in 'blob *.blob.core.windows.net 11.22.33.41' 'blob .blob.core.windows.net 11.22.33.41' \
+    'blob extra.fixture.blob.core.windows.net 11.22.33.41' 'control github.com@evil.invalid 11.22.33.41' \
+    'control other.actions.githubusercontent.com. 11.22.33.41' 'api api.github.com 11.22.33.41' \
+    'blob xyz.blob.core.windows.net 11.22.33.99' 'blob xyz.blob.core.windows.net 169.254.169.254' \
+    'blob xyz.blob.core.windows.net ::1' 'blob xyz.blob.core.windows.net 011.22.33.41' \
+    'blob xyz.blob.core.windows.net 11.22.33.41 extra'; do
+    { cat pins; echo "$value"; } > invalid
+    reject invalid job
+done
+{ cat pins; printf 'blob oth\0er.blob.core.windows.net 11.22.33.41\n'; } > invalid
+reject invalid job
 for f in link/*-address.sh; do bash -n "$f"; done
-if "$d/proxy-link.sh" link aabbccdd 10.44.55.1 10.44.55.2 3128 >/dev/null 2>&1; then exit 1; fi
-if "$d/proxy-link.sh" bad aabbccdd 10.44.55.1 10.44.55.1 3128 >/dev/null 2>&1; then exit 1; fi
-echo 'PASS isolated link, fixed peer tuples, existing destination and duplicate address refusals'
+if render link pins job >/dev/null 2>&1; then exit 1; fi
+if "$d/proxy-link.sh" bad aabbccdd 10.44.55.1 10.44.55.1 3128 peer up pins site job >/dev/null 2>&1; then exit 1; fi
+echo 'PASS exact role/hostname/address bindings, required job roles, protected ranges and isolated link'
