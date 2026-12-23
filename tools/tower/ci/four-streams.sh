@@ -40,29 +40,55 @@ nonce=${BASH_REMATCH[1]}
 [[ $(realpath -e -- "$st") == "$st" && $(stat -c '%u:%a' "$st") == "$EUID:700" && -z $(ls -A "$st") ]] || fail 'Expected fresh private service directory.'
 cd "$st"
 for cmd in ip getent jq qemu-system-x86_64 mkfifo sha256sum timeout; do command -v "$cmd" >/dev/null || fail "Missing $cmd"; done
-cp -- "$here"/{vmlinuz,initrd.gz,client.cpio.gz,busybox,reviewed-hosts.txt} .
+cp -- "$here"/{vmlinuz,initrd.gz,client.cpio.gz,busybox,proxy-link.sh} .
 sha256sum --quiet -c - <<'HASH' || fail 'Pinned guest media or transport helper changed.'
 fd1bce36d1f445baf7e5c93bf05c0eb33ae48889dddc099401f7c7f3a90ceb65  vmlinuz
 475e1e235fcb23e5e466a13cd7bf94e95ef29e816ab08323d8d8037cae241640  initrd.gz
 3b7c3df0ca9effddf07ea9b8ed326c770ef895f6dbcd834e4b8d905d310c8fbc  client.cpio.gz
 dbac288c29ba568459550a2da9e7ae0ded6b1fc728ee9fad3044c44e62d6ac14  busybox
+6270c77f1a7b3c137d91859a152cc486d9b20d7eef8c4b807413bc44af1233c3  proxy-link.sh
 HASH
 printf '%s\n' "$wan/32" "$@" > site
 # Include directly reachable and local prefixes even when publicly numbered.
 ip -4 -j route show table all | jq -er '.[]|select(.scope=="link" or .type=="local")|.dst|select(.!="default")|if contains("/") then . else .+"/32" end' >> site
 sort -u site -o site
-"$here/proxy-link.sh" cfg 00000000 10.0.0.1 10.0.0.2 3128 peer upstream reviewed-hosts.txt site probe >/dev/null
-awk -v w="$wan" '$1=="api" {$3=w} {print}' reviewed-hosts.txt > wan-check
+roles=(checkout api action results)
+hosts=(github.com api.github.com codeload.github.com results-receiver.actions.githubusercontent.com)
+# This is the same verified policy used by the v1 probe. Its output is private
+# staging data only. It enforces canonical IPv4, the four roles and exclusions.
+validate_manifest() {
+    /bin/bash ./proxy-link.sh "$1" 00000000 10.0.0.1 10.0.0.2 3128 peer upstream "$2" "$3" probe >/dev/null
+}
+for i in "${!roles[@]}"; do printf '%s %s %s\n' "${roles[i]}" "${hosts[i]}" "$wan"; done > wan-check
 echo 127.0.0.1/32 > reserved
-"$here/proxy-link.sh" checked 00000000 10.0.0.1 10.0.0.2 3128 peer upstream wan-check reserved probe >/dev/null
+validate_manifest checked wan-check reserved
 read -r dev gateway < <(ip -4 -j route show default | jq -er 'select(length==1)|.[0]|select(.dev and .gateway)|[.dev,.gateway]|@tsv') || fail 'Ambiguous default uplink.'
-[[ -d /sys/class/net/$dev/device ]] || fail 'Default route is not on a physical interface.'
-while read -r role host addr; do
-    getent ahostsv4 "$host" | awk '{print $1}' | sort -u > "dns-$role"
-    grep -Fxq "$addr" "dns-$role" || fail "Current DNS no longer contains the reviewed $role pin."
-    ip -4 -j route get "$addr" | jq -e --arg dev "$dev" --arg gw "$gateway" \
-        'length==1 and .[0].dev==$dev and .[0].gateway==$gw and (.[0].type//"unicast")=="unicast"' >/dev/null || fail "Unexpected route for $role."
-done < cfg/reviewed-hosts.txt
+[[ $dev =~ ^[[:alnum:]_.-]+$ && -d /sys/class/net/$dev/device ]] || fail 'Default route is not on a physical interface.'
+for i in "${!roles[@]}"; do
+    role=${roles[i]} host=${hosts[i]}
+    # One absolute host resolver query. A trailing dot avoids DNS search suffixes.
+    timeout 8 getent ahostsv4 "$host." > "dns-$role" || fail "No resolver answer for $host."
+    awk 'NF<2 || NF>3 || $1 !~ /^[0-9.]+$/ || $2 !~ /^(STREAM|DGRAM|RAW)$/ {exit 1} {print $1}' \
+        "dns-$role" | sort -u > "answers-$role" || fail "Malformed resolver output for $host."
+    mapfile -t answers < "answers-$role"
+    (( ${#answers[@]} > 0 && ${#answers[@]} <= 16 )) || fail "Unexpected IPv4 answer count for $host."
+    printf '%s %s %s\n' "$role" "$host" "${answers[0]}" >> selected
+done
+validate_manifest cfg selected site
+for i in "${!roles[@]}"; do
+    role=${roles[i]}
+    mapfile -t answers < "answers-$role"
+    for j in "${!answers[@]}"; do
+        addr=${answers[j]}
+        if (( j > 0 )); then
+            awk -v role="$role" -v addr="$addr" '$1==role {$3=addr} {print}' selected > candidate
+            validate_manifest "alternate-$role-$j" candidate site
+        fi
+        ip -4 -j route get "$addr" | jq -e --arg addr "$addr" --arg dev "$dev" --arg gw "$gateway" \
+            'length==1 and .[0].dst==$addr and .[0].dev==$dev and .[0].gateway==$gw and (.[0].type//"unicast")=="unicast"' >/dev/null || fail "Unexpected route for $role."
+    done
+done
+while read -r role host addr; do printf 'PIN %s %s\n' "$host" "$addr"; done < cfg/reviewed-hosts.txt
 cat client.cpio.gz >> initrd.gz
 # Each relay's address comes only from the validated role manifest. There is
 # no command, address, DNS lookup or port selection in the guest protocol.
