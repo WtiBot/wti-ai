@@ -302,10 +302,15 @@ ci_key() {
     # what wti-ci could already read or write, never a root-owned file.
     if [[ -e $ak ]]; then
         [[ -f $ak ]] || die "$ak is not a regular file; review it by hand."
-        if as_ci grep -qxF -- "$ci_line" "$ak"; then say "ok: the CI key is already authorized, restricted to $ci_source"; return; fi
-        if as_ci awk -v b="$ci_blob" '{ for (i = 1; i <= NF; i++) if ($i == b) f = 1 } END { exit !f }' "$ak"; then
-            die "That key is already in $ak with other options; refusing to add a second line. Review it by hand."
-        fi
+        # Look at every line holding this key first: any line other than the exact restricted one
+        # (unrestricted, other source, other options) stops, even if the exact line is there too.
+        # awk exits 0 = only the exact line, 1 = key not present, 2 = present with other options (2 is also awk's read error, so that stops too).
+        local found=0
+        as_ci awk -v b="$ci_blob" -v want="$ci_line" '
+            { for (i = 1; i <= NF; i++) if ($i == b) { if ($0 == want) e = 1; else o = 1 } }
+            END { exit (o ? 2 : (e ? 0 : 1)) }' "$ak" || found=$?
+        (( found != 2 )) || die "That key is already in $ak with other options (or $ak could not be read); refusing to go on. Review it by hand."
+        if (( found == 0 )); then say "ok: the CI key is already authorized, restricted to $ci_source"; return; fi
     fi
     if [[ $mode == --dry-run ]]; then say "would: add the CI key to $ak, restricted to $ci_source, no PTY or forwarding"; return; fi
     [[ ! -L $ssh_dir ]] || die "$ssh_dir is a symlink; review it by hand."
@@ -391,7 +396,17 @@ adoptium_sources() {
         "$adoptium_repo" "$adoptium_suite" "$adoptium_keyring"
 }
 adoptium_repo_setup() {
-    local tmp out fpr
+    local tmp out fpr d
+    # The folders apt reads these from must be root-only too, or another account could swap the
+    # checked files out between this check and apt-get update.
+    for d in /etc /etc/apt /etc/apt/sources.list.d; do
+        [[ -d $d && ! -L $d ]] || die "$d is missing or a symlink; review it by hand."
+        root_only "$d"
+    done
+    if [[ -e /etc/apt/keyrings || -L /etc/apt/keyrings ]]; then
+        [[ -d /etc/apt/keyrings && ! -L /etc/apt/keyrings ]] || die '/etc/apt/keyrings is not a real folder; review it by hand.'
+        root_only /etc/apt/keyrings
+    fi
     no_link "$adoptium_keyring"; no_link "$adoptium_list"
     if [[ -e $adoptium_keyring ]]; then
         [[ $(key_fpr "$adoptium_keyring") == "$adoptium_fpr" ]] ||
