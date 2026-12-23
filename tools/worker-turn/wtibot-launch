@@ -1,0 +1,86 @@
+#!/bin/bash
+# SPDX-License-Identifier: EPL-2.0
+# Start one contained worker as wti-bot and run its turns through the check-in gate.
+#   sudo -u wti-bot /usr/bin/wtibot-launch AGENT QUEST
+# DRAFT (Dooit, WORKER-STATUS-01 01.8): Sys owns review; see README "wtibot-launch".
+set +x
+set -euo pipefail
+export PATH=/usr/bin:/bin LC_ALL=C
+umask 077
+
+usage() { printf '%s\n' 'Usage: wtibot-launch AGENT QUEST'; }
+die() { printf 'wtibot-launch: %s\n' "$1" >&2; exit "${2:-2}"; }
+if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
+(( $# == 2 )) || { usage >&2; exit 2; }
+agent=$1 quest=$2
+id='^[a-z0-9][a-z0-9._:-]{0,127}$'
+[[ "$agent" =~ $id && "$quest" =~ $id ]] || die 'agent and quest must be short lowercase ids'
+
+# Test hook only: sudo resets the environment, so a normal `sudo -u wti-bot` run ignores it.
+root=${WTIBOT_ROOT:-}
+if [[ -z "$root" ]]; then
+    [[ "$(id -un)" == wti-bot ]] || die 'run as: sudo -u wti-bot /usr/bin/wtibot-launch AGENT QUEST'
+fi
+conf="$root/etc/wtibot/workers/$agent.conf"
+state="$root/var/lib/wtibot"
+
+# The worker config is operator-owned data. It is parsed, never sourced.
+[[ -f "$conf" && ! -L "$conf" ]] || die "no worker config at $conf"
+if [[ -z "$root" ]]; then
+    [[ "$(stat -c '%U' -- "$conf")" == root ]] || die 'worker config must be owned by root'
+fi
+(( (8#$(stat -c '%a' -- "$conf") & 022) == 0 )) || die 'worker config must not be group/world writable'
+setting() {
+    local value
+    value=$(sed -n "s/^$1=//p" -- "$conf" | tail -n 1)
+    [[ -n "$value" ]] || die "worker config lacks $1"
+    printf '%s' "$value"
+}
+checkin=$(setting CHECKIN) host=$(setting HOST) runner=$(setting RUNNER) reporter=$(setting REPORTER)
+max_age=$(setting MAX_AGE_SECONDS) turn_seconds=$(setting TURN_SECONDS) max_turns=$(setting MAX_TURNS)
+[[ "$max_turns" =~ ^[1-9][0-9]{0,2}$ ]] || die 'MAX_TURNS must be 1-999'
+[[ -x "$checkin" && -x "$host" ]] || die 'CHECKIN and HOST must be executables'
+
+run="$agent-$quest-$(date -u +%Y%m%dT%H%M%SZ)"
+registrar="$state/registrar/$agent.json"
+mkdir -p -- "$state/registrar"
+
+# One registrar record per agent, replaced atomically; the app's live registrar reads these.
+record() {
+    local tmp
+    tmp=$(mktemp -- "$registrar.XXXXXX")
+    jq -n --arg agent "$agent" --arg quest "$quest" --arg run "$run" --arg state "$1" \
+        --arg turn "${2:-}" --arg detail "${3:-}" --argjson pid "$$" \
+        --arg started "$started" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{version:1, agent:$agent, quest:$quest, runId:$run, pid:$pid, state:$state,
+          turn:$turn, detail:$detail, startedAt:$started, updatedAt:$at}' >"$tmp"
+    chmod 644 -- "$tmp"   # the app's registrar view reads it; it holds no secrets
+    mv -f -- "$tmp" "$registrar"
+}
+started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+trap 'record stopped "" "launcher interrupted"; exit 130' INT TERM
+record starting
+
+# Runner exit codes, set by the container entry point:
+#   0 = turn closed, more work;  10 = quest done or handed off;  11 = blocked on someone else.
+for (( n = 1; n <= max_turns; n++ )); do
+    # The host names the current authoritative revision; the gate checks the snapshot against it.
+    if ! revision=$(timeout -k 1s 5s "$host" revision "$agent" "$run" 2>/dev/null) \
+        || ! [[ "$revision" =~ ^[a-f0-9]{40}$ ]]; then
+        record blocked "" 'check-in source unavailable (no revision)'
+        die 'check-in source unavailable; nothing was run' 75
+    fi
+    turn=$(cat /proc/sys/kernel/random/uuid)
+    record checking-in "$turn"
+    rc=0
+    "$checkin" "$host" "$runner" "$reporter" "$agent" "$run" "$turn" "$revision" \
+        "$max_age" "$turn_seconds" || rc=$?
+    case $rc in
+        0) record working "$turn" "turn $n closed" ;;
+        10) record done "$turn" 'quest done or handed off'; exit 0 ;;
+        11) record blocked "$turn" 'worker reported blocked'; exit 0 ;;
+        75) record blocked "$turn" 'check-in refused: stale, missing or unconfirmed'; exit 75 ;;
+        *) record stopped "$turn" "turn exited $rc"; exit "$rc" ;;
+    esac
+done
+record stopped "" "reached MAX_TURNS=$max_turns"

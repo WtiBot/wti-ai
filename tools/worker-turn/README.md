@@ -24,3 +24,40 @@ Host contract:
 - Optional REPORTER receives TURN as argument and one concise observation line on stdin, independent of admission and lastSeen. A per-turn operation ID enables exact retry on the existing Log tool. Logging failure does not admit or undo a turn. A reporter must never broaden the worker's scope.
 
 The isolated Spock tests prove an A-to-B revision change with the revoked task and old message excluded, stale/missing/foreign input blocked without execution or lastSeen, admission and lifecycle/report failures kept distinct, host environment/extra FD not passed, and bounded runner deadlines. Run `gradle -p tools/worker-turn test`. An optional test with `WTI_TEST_LOG_MCP` set to the absolute path of an already verified local Log MCP runner uses a fake transport exclusively: no live server or grant. Production still needs a separately reviewed host implementation with a verified own-assignment/inbox read, atomic admission and isolation. Do not install or use the fixtures as a production launcher.
+
+## wtibot-launch (DRAFT, WORKER-STATUS-01 01.8)
+
+James, Dec 23 09:36Z: "I am willing to `sudo -u wti-bot /usr/bin/wtibot-launch` as needed - preferably something that mounts the wtibot (or other creds as needed) into the container, along w/ their workspace already mounted into the container".
+
+- `wtibot-launch AGENT QUEST` runs as `wti-bot`. It reads `/etc/wtibot/workers/AGENT.conf` (root-owned, parsed, never sourced), asks HOST for the current revision, and runs up to MAX_TURNS turns through `check-in`. It stops on done (10), blocked (11), a refused check-in (75) or any other exit. It writes `/var/lib/wtibot/registrar/AGENT.json` (state, quest, run, turn, time) for the app's live registrar (01.9).
+- `container-runner` is the gate's RUNNER. It reads `workerId` and `turnId` from the admitted snapshot and starts the worker's IMAGE under rootless podman, with only `/var/lib/wtibot/creds/AGENT` mounted read-only and `/var/lib/wtibot/work/AGENT` read-write. It drops all capabilities and sets no-new-privileges, a read-only root, and pid, memory and CPU limits. The snapshot goes to the worker on stdin.
+- **Not built yet (Sys):** the HOST adapter (`revision`, `snapshot`, `admit`, `clock-out` against the Blaze Engineering assignments and inbox), the worker IMAGE (entry point runs the #64 worker laws and exits 0/10/11), and the Engineering-only `log-mcp` REPORTER seat.
+
+Example `/etc/wtibot/workers/AGENT.conf`:
+
+```
+CHECKIN=/usr/lib/wtibot/check-in
+HOST=/usr/lib/wtibot/host
+RUNNER=/usr/lib/wtibot/container-runner
+REPORTER=/usr/lib/wtibot/reporter-AGENT
+IMAGE=localhost/wtibot-worker:latest
+MAX_AGE_SECONDS=120
+TURN_SECONDS=1800
+MAX_TURNS=20
+```
+
+Install (James runs these from a checkout of this branch, once the HOST adapter exists; no sudoers change is needed because he runs `sudo -u wti-bot` himself):
+
+```
+sudo install -d -o root -g root -m 0755 /usr/lib/wtibot /etc/wtibot /etc/wtibot/workers
+sudo install -o root -g root -m 0755 tools/worker-turn/wtibot-launch /usr/bin/wtibot-launch
+sudo install -o wti-bot -g wti-bot -m 0755 tools/worker-turn/check-in tools/worker-turn/container-runner /usr/lib/wtibot/
+sudo install -d -o wti-bot -g wti-bot -m 0700 /var/lib/wtibot/creds /var/lib/wtibot/work
+sudo install -d -o wti-bot -g wti-bot -m 0755 /var/lib/wtibot/registrar
+```
+
+`check-in` requires HOST and RUNNER to be owned by the account that runs it (`wti-bot`) and not group/world writable, so those two are `wti-bot`-owned 0755 inside a root-owned directory. Rootless podman for `wti-bot` may also need subuid/subgid entries and a runtime directory; Sys verifies that on jxn-msi before James installs.
+
+Undo, all of it: `sudo rm -f /usr/bin/wtibot-launch && sudo rm -rf /usr/lib/wtibot /etc/wtibot /var/lib/wtibot`
+
+Smoke-tested in the cloud with a fake HOST and gate (`WTIBOT_ROOT` test hook, which sudo's environment reset removes): done after 3 turns, refused check-in gives `blocked` with nothing run, missing revision gives `blocked` with nothing run, and running without `wti-bot` is refused. Not run on jxn-msi or with podman.

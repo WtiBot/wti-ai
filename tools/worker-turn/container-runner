@@ -1,0 +1,39 @@
+#!/bin/bash
+# SPDX-License-Identifier: EPL-2.0
+# RUNNER for check-in: start the worker's container for one admitted turn.
+# The gate invokes this with no arguments, an empty environment and the validated snapshot on stdin.
+# DRAFT (Dooit, WORKER-STATUS-01 01.8): Sys owns review; see README "wtibot-launch".
+set +x
+set -euo pipefail
+export PATH=/usr/bin:/bin LC_ALL=C
+
+snapshot=$(head -c 262145)
+(( ${#snapshot} <= 262144 )) || exit 64
+worker=$(jq -er '.workerId' <<<"$snapshot") || exit 64
+turn=$(jq -er '.turnId' <<<"$snapshot") || exit 64
+[[ "$worker" =~ ^[a-z0-9][a-z0-9._:-]{0,127}$ && "$turn" =~ ^[a-f0-9-]{36}$ ]] || exit 64
+
+conf="/etc/wtibot/workers/$worker.conf"
+[[ -f "$conf" && ! -L "$conf" && "$(stat -c '%U' -- "$conf")" == root ]] || exit 64
+setting() { sed -n "s/^$1=//p" -- "$conf" | tail -n 1; }
+image=$(setting IMAGE)
+[[ -n "$image" ]] || exit 64
+
+creds="/var/lib/wtibot/creds/$worker"     # wti-bot 0700: WtiBot token, Engineering reporter seat
+work="/var/lib/wtibot/work/$worker"       # the worker's own worktree(s)
+[[ -d "$creds" && -d "$work" ]] || exit 64
+
+# Rootless podman runs as wti-bot itself; docker group membership would be root-equivalent.
+runtime=/usr/bin/podman
+[[ -x "$runtime" ]] || exit 69
+
+# Only the worker's credentials (read-only) and workspace (read-write) enter the container.
+exec "$runtime" run --rm -i \
+    --name "wtibot-$worker-${turn:0:8}" \
+    --userns=keep-id --cap-drop=ALL --security-opt=no-new-privileges \
+    --pids-limit=512 --memory=4g --cpus=2 \
+    --read-only --tmpfs /tmp:rw,size=512m \
+    -v "$creds:/run/wtibot/creds:ro" \
+    -v "$work:/work:rw" -w /work \
+    -e WTIBOT_WORKER="$worker" -e WTIBOT_TURN="$turn" \
+    "$image" <<<"$snapshot"
