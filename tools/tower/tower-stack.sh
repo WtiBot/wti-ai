@@ -8,13 +8,21 @@ export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 usage() {
     cat <<'HELP'
-Usage: bash tower-stack.sh [--dry-run | --apply] [--with-jdk21] [--adoptium-suite NAME] | --help
+Usage: bash tower-stack.sh [--dry-run | --apply] [--accounts-only] [--with-jdk21]
+                          [--adoptium-suite NAME]
+                          [--ci-ssh-public-key FILE --ci-ssh-allow-from SOURCE]
+       bash tower-stack.sh --help
   --dry-run   Default. Show what would change. Changes nothing.
   --apply     Run as root on the installed Tower, after `tower-provision.sh --apply`.
 
 What --apply does, each step skipped when already done:
   1. wti-bot account: a normal user (uid 1000+) with a locked password, no login shell,
      and no supplementary groups. Refuses an existing wti-bot that differs.
+  1b. Only with --ci-ssh-public-key FILE --ci-ssh-allow-from SOURCE (both, checked before
+     anything changes): a wti-ci login (uid 1000+, own group only, password locked, bash)
+     and that one public key, allowed only from SOURCE (one IP or CIDR) with no PTY and
+     no forwarding. Existing keys are kept; the same key already present with other
+     options stops the script. Private keys and multi-key files are refused.
   2. A subordinate uid/gid range of 65536 for wti-bot (needed by rootless Podman),
      placed after every existing range in /etc/subuid and /etc/subgid.
   3. loginctl enable-linger wti-bot, so its user services and /run/user/UID exist
@@ -27,6 +35,8 @@ What --apply does, each step skipped when already done:
      Ubuntu archive, listening on 127.0.0.1 only. Services are kept from starting
      until they are bound to localhost; if any port is missing or listens beyond
      127.0.0.1, the metrics units are stopped and disabled.
+
+--accounts-only does steps 1, 1b and 2 only: no apt update, packages or services.
 
 Not done here (later stages, printed at the end): Tailscale, the Watcher, the
 wtibot-launch install (not yet approved by James), the Android SDK.
@@ -42,6 +52,8 @@ step() {
 }
 
 user=wti-bot
+ci_user=wti-ci
+ci_key_file= ci_source= accounts_only=0 ci_line= ci_blob=
 range_size=65536
 policy_rc=/usr/sbin/policy-rc.d
 units=() new_units=() made_policy=0
@@ -157,6 +169,95 @@ account() {
         fi
     else
         say "would: lock $user's password"
+    fi
+}
+
+# --- 1b. wti-ci login and its one CI key (only with --ci-ssh-public-key) ------------------------
+# validate_ci_inputs: checks the key file and source before anything changes, in both modes.
+# Builds ci_line, the exact authorized_keys line: from="SOURCE",restrict TYPE BLOB wti-ci
+# (restrict = no port/agent/X11 forwarding, no PTY, no ~/.ssh/rc). The caller's comment is dropped.
+validate_ci_inputs() {
+    [[ -n $ci_key_file || -n $ci_source ]] || return 0
+    [[ -n $ci_key_file && -n $ci_source ]] || die '--ci-ssh-public-key and --ci-ssh-allow-from go together.'
+    command -v ssh-keygen >/dev/null || die 'ssh-keygen is missing (package openssh-client); install it first.'
+    [[ -f $ci_key_file && ! -L $ci_key_file && -r $ci_key_file ]] || die "Not a readable regular file: $ci_key_file"
+    (( $(stat -c %s -- "$ci_key_file") <= 16384 )) || die 'The public key file is too large.'
+    grep -q 'PRIVATE KEY' -- "$ci_key_file" && die 'That file holds a private key. Pass the .pub file only.'
+    local lines type blob bits
+    lines=$(grep -c . -- "$ci_key_file") || true
+    (( lines == 1 )) || die "Expected exactly one public key line, found $lines."
+    read -r type blob _ < <(grep . -- "$ci_key_file")
+    case $type in
+        ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-rsa) ;;
+        *) die "Unsupported key type or an options prefix ('$type'); give one bare public key." ;;
+    esac
+    [[ $blob =~ ^[A-Za-z0-9+/]+={0,3}$ ]] || die 'The key data is not base64.'
+    bits=$(printf '%s %s\n' "$type" "$blob" | ssh-keygen -l -f - 2>/dev/null | awk '{print $1}') ||
+        die 'ssh-keygen does not accept that public key.'
+    [[ $bits =~ ^[0-9]+$ ]] || die 'ssh-keygen does not accept that public key.'
+    [[ $type != ssh-rsa ]] || (( bits >= 3072 )) || die "RSA key is $bits bits; at least 3072 needed."
+    # One IPv4 or IPv6 address, optionally with a prefix length. No names or wildcards.
+    local ok=0 a b c d pfx
+    if [[ $ci_source =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?$ ]]; then
+        a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]} c=${BASH_REMATCH[3]} d=${BASH_REMATCH[4]} pfx=${BASH_REMATCH[6]:-32}
+        (( a <= 255 && b <= 255 && c <= 255 && d <= 255 && pfx >= 8 && pfx <= 32 )) && ok=1
+    elif [[ $ci_source =~ ^[0-9a-fA-F:]{2,39}(/([0-9]{1,3}))?$ && $ci_source == *:* ]]; then
+        pfx=${BASH_REMATCH[2]:-128}; (( pfx >= 16 && pfx <= 128 )) && ok=1
+    fi
+    (( ok )) || die "--ci-ssh-allow-from must be one IP address or CIDR (IPv4 /8-/32, IPv6 /16-/128)."
+    ci_line="from=\"$ci_source\",restrict $type $blob $ci_user"
+    ci_blob=$blob
+}
+ci_account() {
+    say "== 1b. $ci_user login (CI over SSH)"
+    if [[ -z $ci_key_file ]]; then say "skip: no --ci-ssh-public-key given; $ci_user not created or changed"; return; fi
+    say "key: $(printf '%s\n' "${ci_line#* }" | ssh-keygen -l -f - | awk '{print $1, $2, $4}'), allowed from $ci_source only"
+    command -v sshd >/dev/null || [[ -x /usr/sbin/sshd ]] || say 'note: openssh-server is not installed, so the CI key has no effect until it is.'
+    if id -u "$ci_user" >/dev/null 2>&1; then
+        local uid primary extra shell
+        uid=$(id -u "$ci_user")
+        (( uid >= 1000 && uid < 60000 )) || die "$ci_user exists with uid $uid; expected a normal user (1000-59999)."
+        primary=$(id -gn "$ci_user")
+        [[ $primary == "$ci_user" ]] || die "$ci_user's primary group is $primary; expected $ci_user."
+        extra=$(id -nG "$ci_user" | tr ' ' '\n' | grep -vx "$primary" | paste -sd' ' -) || true
+        [[ -z $extra ]] || die "$ci_user is also in: $extra. Remove those groups by hand first."
+        shell=$(getent passwd "$ci_user" | cut -d: -f7)
+        [[ $shell == /bin/bash || $shell == /usr/bin/bash || $shell == /bin/sh ]] ||
+            die "$ci_user has shell $shell; CI needs a shell to run commands. Not changed; fix it by hand."
+        say "ok: $ci_user exists (uid $uid), only group $primary, shell $shell"
+    else
+        step "create $ci_user (home /home/$ci_user, shell /bin/bash, own group)" -- \
+            useradd --create-home --home-dir "/home/$ci_user" --shell /bin/bash --user-group "$ci_user"
+    fi
+    if [[ $mode == --apply ]]; then
+        [[ $(passwd -S "$ci_user" 2>/dev/null | awk '{print $2}') == L ]] || step "lock $ci_user's password" -- passwd -l "$ci_user"
+    else
+        say "would: make sure $ci_user's password is locked"
+    fi
+    ci_key
+}
+# ci_key: add ci_line to wti-ci's authorized_keys unless already there. If the same key is already
+# authorized with other options (or none), stop: adding a second, restricted line wouldn't restrict it.
+ci_key() {
+    local home ssh_dir ak
+    home=$(getent passwd "$ci_user" | cut -d: -f6); home=${home:-/home/$ci_user}
+    ssh_dir=$home/.ssh ak=$ssh_dir/authorized_keys
+    if [[ -e $ak ]]; then
+        [[ -f $ak && ! -L $ak && ! -L $ssh_dir ]] || die "$ak or its folder is not a regular file/folder; review it by hand."
+        if grep -qxF -- "$ci_line" "$ak"; then say "ok: the CI key is already authorized, restricted to $ci_source"; return; fi
+        if awk -v b="$ci_blob" '{ for (i = 1; i <= NF; i++) if ($i == b) f = 1 } END { exit !f }' "$ak"; then
+            die "That key is already in $ak with other options; refusing to add a second line. Review it by hand."
+        fi
+    fi
+    if [[ $mode == --dry-run ]]; then say "would: add the CI key to $ak, restricted to $ci_source, no PTY or forwarding"; return; fi
+    [[ ! -L $ssh_dir ]] || die "$ssh_dir is a symlink; review it by hand."
+    [[ -d $ssh_dir ]] || install -d -o "$ci_user" -g "$ci_user" -m 0700 "$ssh_dir"
+    say "+ add the CI key to $ak (restricted to $ci_source)"
+    if [[ -e $ak ]]; then
+        printf '%s\n' "$ci_line" >> "$ak"
+    else
+        install -o "$ci_user" -g "$ci_user" -m 0600 /dev/null "$ak"
+        printf '%s\n' "$ci_line" > "$ak"
     fi
 }
 
@@ -375,6 +476,9 @@ main() {
             --help|-h) usage; exit 0 ;;
             --dry-run|--apply) mode=$1 ;;
             --with-jdk21) with_jdk21=1 ;;
+            --accounts-only) accounts_only=1 ;;
+            --ci-ssh-public-key) [[ -n ${2:-} ]] || { usage >&2; exit 2; }; ci_key_file=$2; shift ;;
+            --ci-ssh-allow-from) [[ -n ${2:-} ]] || { usage >&2; exit 2; }; ci_source=$2; shift ;;
             --adoptium-suite)
                 [[ ${2:-} =~ ^[a-z]{3,20}$ ]] || { printf 'Bad --adoptium-suite\n' >&2; exit 2; }
                 adoptium_suite=$2; shift ;;
@@ -383,17 +487,21 @@ main() {
         shift
     done
     [[ $adoptium_suite =~ ^[a-z]{3,20}$ ]] || die 'Cannot tell the Ubuntu codename for the Adoptium repo; pass --adoptium-suite.'
+    validate_ci_inputs   # before any change, in both modes
     check_system
     if [[ $mode == --apply ]]; then
         (( EUID == 0 )) || die 'Use: sudo bash ./tower-stack.sh --apply'
-        apt-get --error-on=any update
+        (( accounts_only )) || apt-get --error-on=any update
     fi
-    say "Mode: $mode"
+    say "Mode: $mode$( (( accounts_only )) && printf ' (accounts only: no packages or services)')"
     account
+    ci_account
     subids
-    linger
-    jdks
-    metrics
+    if (( ! accounts_only )); then
+        linger
+        jdks
+        metrics
+    fi
     later_stages
     if [[ $mode == --dry-run ]]; then
         say 'Dry run complete. To apply: sudo bash ./tower-stack.sh --apply'

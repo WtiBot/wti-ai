@@ -12,6 +12,9 @@ bash ./tower-provision.sh                # stage 1 dry run
 sudo bash ./tower-provision.sh --apply
 bash ./tower-stack.sh                    # stage 2 dry run
 sudo bash ./tower-stack.sh --apply
+# optional: the wti-ci login for CI over SSH, with one public key allowed from one address
+bash ./tower-stack.sh --accounts-only --ci-ssh-public-key ci.pub --ci-ssh-allow-from ADDRESS
+sudo bash ./tower-stack.sh --apply --accounts-only --ci-ssh-public-key ci.pub --ci-ssh-allow-from ADDRESS
 ```
 
 Both refuse a live USB or memory-backed root, simulate installs first, and stop if a package plan would upgrade or remove anything. Stage 2 skips
@@ -21,6 +24,13 @@ The one third-party repository is Adoptium (Eclipse Temurin), approved by James 
 full JDKs. Its signing key is pinned by fingerprint in `tower-stack.sh`; check the pin against
 https://adoptium.net/installation/linux/ before the first `--apply`. A mismatch adds nothing and
 stops. Temurin doesn't bundle JavaFX.
+
+**CI over SSH (James, Dec 23):** `wti-ci` is a normal account (own group only, password locked,
+bash) created only when a key is given. Its one key is installed as
+`from="ADDRESS",restrict ...`: remote commands from that address only, no interactive terminal,
+no port/agent/X11 forwarding. The address and key are supplied at run time and never stored in
+this repo. `wti-bot` gets no SSH. Existing keys are kept; the same key already present with other
+options stops the script. `--accounts-only` does the account steps without packages or services.
 
 Later stages, not scripted yet: Tailscale (optional), the Watcher (history #69), the
 `wtibot-launch` install (wti-ai #1, not yet approved), the Android SDK if Droid builds move here.
