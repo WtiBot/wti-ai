@@ -26,6 +26,8 @@ case $1 in
     trap '[[ -e "$s/stuck" ]] || rm -f "$s/containers/$name"; exit 143' TERM
     cat > /dev/null
     echo 'worker transcript line'; echo 'worker stderr line' >&2
+    # flood: print about 6 MiB, more than the runner keeps.
+    if [[ -e "$s/flood" ]]; then head -c 6291456 /dev/zero | tr '\0' 'x'; fi
     # client-dies: the client fails right away and leaves its container running.
     if [[ -e "$s/client-dies" ]]; then trap - TERM; exit 125; fi
     signalled=0

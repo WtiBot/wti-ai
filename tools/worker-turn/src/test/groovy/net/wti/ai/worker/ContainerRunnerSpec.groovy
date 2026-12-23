@@ -231,6 +231,21 @@ class ContainerRunnerSpec extends Specification {
         file("root/var/lib/wtibot/runs/${RUN}.${TURN}.log").text.contains('worker stderr line')
     }
 
+    def 'the per-turn log is owner-only and keeps at most 4 MiB while the worker runs'() {
+        given:
+        file('root/podman-state/flood').createNewFile()
+
+        when:
+        def result = run()
+        def log = file("root/var/lib/wtibot/runs/${RUN}.${TURN}.log")
+
+        then:
+        result.code == 10
+        log.length() <= 4 * 1024 * 1024
+        log.length() > 1024 * 1024
+        Files.getPosixFilePermissions(log.toPath()) == PosixFilePermissions.fromString('rw-------')
+    }
+
     def 'an existing per-turn log or link refuses (64) and podman never runs'() {
         given:
         Files.createSymbolicLink(file("root/var/lib/wtibot/runs/${RUN}.${TURN}.log").toPath(), file('elsewhere').toPath())
