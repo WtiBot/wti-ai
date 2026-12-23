@@ -93,6 +93,27 @@ turn_seconds=$(setting TURN_SECONDS)    # hard deadline per turn
 max_turns=$(setting MAX_TURNS)          # this launch stops after this many turns
 [[ "$max_turns" =~ ^[1-9][0-9]{0,2}$ ]] || die 'MAX_TURNS must be 1-999'
 
+# optional_setting KEY DEFAULT -> the last KEY=value line, or DEFAULT when the config has no KEY line.
+# A KEY= line with nothing after it is set (to empty), not unset, and a near-miss spelling (spaces
+# around KEY or its =) is refused rather than read as unset, so a typo can't quietly mean DEFAULT.
+optional_setting() {
+    local exact loose
+    exact=$(grep -c -- "^$1=" "$conf") || [[ $exact == 0 ]] || die "could not read $1 from $conf"
+    loose=$(grep -c -- "^[[:space:]]*$1[[:space:]]*=" "$conf") || [[ $loose == 0 ]] ||
+        die "could not read $1 from $conf"
+    [[ $exact == "$loose" ]] || die "worker config has a malformed $1 line; write it as $1=value"
+    if [[ $exact == 0 ]]; then printf '%s' "$2"; else sed -n "s/^$1=//p" -- "$conf" | tail -n 1; fi
+}
+# Strict boolean, off unless the operator opts in: exactly "true" passes check-in its leading
+# --require-clock-out-receipt flag (as argv[1], one word); "false" or no line passes nothing, as
+# before. Any other value stops the launch here, before any helper runs or any turn is admitted.
+require_receipt=$(optional_setting REQUIRE_CLOCK_OUT_RECEIPT false)
+case $require_receipt in
+    true)  checkin_flags=(--require-clock-out-receipt) ;;
+    false) checkin_flags=() ;;
+    *)     die 'REQUIRE_CLOCK_OUT_RECEIPT must be exactly true or false (no line means false)' ;;
+esac
+
 # Every helper must be a protected install before anything runs, including the `host revision`
 # call below. check-in enforces the same rule again.
 
@@ -311,8 +332,9 @@ for (( n = 1; n <= max_turns; n++ )); do
     record checking-in "$turn"
 
     # check-in doesn't get the lock descriptor, so nothing it leaves behind can hold the agent lock.
-    "$checkin" "$host" "$runner" "$reporter" "$agent" "$run" "$turn" "$revision" \
-        "$max_age" "$turn_seconds" {lock}>&- &
+    # The opt-in flag, when set, must be check-in's argv[1]; the array expands to it or to nothing.
+    "$checkin" ${checkin_flags[@]+"${checkin_flags[@]}"} "$host" "$runner" "$reporter" "$agent" \
+        "$run" "$turn" "$revision" "$max_age" "$turn_seconds" {lock}>&- &
     child=$!
     (( interrupted == 0 )) || kill -TERM "$child" 2>/dev/null || true
     wait_child

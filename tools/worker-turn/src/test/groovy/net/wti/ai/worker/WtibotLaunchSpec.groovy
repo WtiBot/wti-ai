@@ -71,6 +71,123 @@ MAX_TURNS=3
         lines('checkins').size() == 1
     }
 
+    def 'REQUIRE_CLOCK_OUT_RECEIPT #shown passes check-in no flag, so argv[1] is HOST as before'() {
+        given:
+        configure(extra)
+
+        when:
+        def result = launch()
+        def args = checkinArgs()
+
+        then:
+        result.code == 0
+        args.size() == 9
+        args[0] == file('host').path
+        !args.contains('--require-clock-out-receipt')
+        lines('checkins') == ["$AGENT ${record().turn}".toString()]
+        record().state == 'done'
+
+        where:
+        shown             | extra
+        'unset'           | ''
+        'false'           | 'REQUIRE_CLOCK_OUT_RECEIPT=false\n'
+        'true then false' | 'REQUIRE_CLOCK_OUT_RECEIPT=true\nREQUIRE_CLOCK_OUT_RECEIPT=false\n'
+    }
+
+    def 'REQUIRE_CLOCK_OUT_RECEIPT=true passes --require-clock-out-receipt as check-in\'s argv[1], one word'() {
+        given:
+        configure('REQUIRE_CLOCK_OUT_RECEIPT=true\n')
+
+        when:
+        def result = launch()
+        def args = checkinArgs()
+
+        then:
+        result.code == 0
+        args.size() == 10
+        args[0] == '--require-clock-out-receipt'
+        args[1] == file('host').path
+        args.count('--require-clock-out-receipt') == 1
+        lines('checkins') == ["$AGENT ${record().turn}".toString()]   // the other arguments keep their places
+        record().state == 'done'
+        record().unresolved == null
+    }
+
+    def 'an invalid REQUIRE_CLOCK_OUT_RECEIPT (#shown) refuses (2) before anything runs or is written'() {
+        given:
+        configure(extra)
+
+        when:
+        def result = launch()
+
+        then:
+        result.code == 2
+        result.output.contains('REQUIRE_CLOCK_OUT_RECEIPT')
+        !file('checkin-argv').exists()
+        !file('checkins').exists()
+        !file("root/var/lib/wtibot/registrar/${AGENT}.json").exists()
+        file('root/var/lib/wtibot/runs').list().length == 0
+
+        where:
+        shown             | extra
+        'empty'           | 'REQUIRE_CLOCK_OUT_RECEIPT=\n'
+        'TRUE'            | 'REQUIRE_CLOCK_OUT_RECEIPT=TRUE\n'
+        'yes'             | 'REQUIRE_CLOCK_OUT_RECEIPT=yes\n'
+        '1'               | 'REQUIRE_CLOCK_OUT_RECEIPT=1\n'
+        'trailing space'  | 'REQUIRE_CLOCK_OUT_RECEIPT=true \n'
+        'leading space'   | 'REQUIRE_CLOCK_OUT_RECEIPT= true\n'
+        'two words'       | 'REQUIRE_CLOCK_OUT_RECEIPT=true --x\n'
+        'carriage return' | 'REQUIRE_CLOCK_OUT_RECEIPT=true\r\n'
+        'false then on'   | 'REQUIRE_CLOCK_OUT_RECEIPT=false\nREQUIRE_CLOCK_OUT_RECEIPT=on\n'
+        'spaced key'      | 'REQUIRE_CLOCK_OUT_RECEIPT = true\n'
+        'indented key'    | '  REQUIRE_CLOCK_OUT_RECEIPT=true\n'
+    }
+
+    def 'with REQUIRE_CLOCK_OUT_RECEIPT=true an uncertain end (#code) stays unresolved until the operator accepts it'() {
+        given:
+        configure('REQUIRE_CLOCK_OUT_RECEIPT=true\n')
+        file('checkin-exit').text = code
+
+        when:
+        def first = launch()
+        def pending = record().turn
+        def evidence = file("root/var/lib/wtibot/registrar/${AGENT}.json").text
+        file('checkin-exit').text = '10'
+        def again = launch()
+        configure('REQUIRE_CLOCK_OUT_RECEIPT=false\n')   // the last line wins: the opt-in is off again
+        def off = launch()
+        def untouched = file("root/var/lib/wtibot/registrar/${AGENT}.json").text == evidence
+        approve(pending)
+        def accepted = launch('--accept-unresolved', pending)
+
+        then:
+        first.code == code as int
+        new JsonSlurper().parseText(evidence).unresolved.turn == pending
+        again.code == 79
+        again.output.contains("turn $pending is unresolved")
+        off.code == 79
+        untouched                                // neither refusal rewrote the record
+        accepted.code == 0
+        lines('checkins').size() == 2            // the refused launches admitted nothing
+        record().state == 'done'
+        record().unresolved == null
+
+        where:
+        code << ['76', '77', '78']
+    }
+
+    /** Appends lines to the fixture's worker config; as in the launcher, the last KEY= line wins. */
+    private void configure(String extra) {
+        file("root/etc/wtibot/workers/${AGENT}.conf") << extra
+    }
+
+    /** check-in's arguments as the fake gate received them, argv[1] first. */
+    private List<String> checkinArgs() {
+        def recorded = file('checkin-argv').readLines('UTF-8')
+        assert recorded && recorded.size() == (recorded[0] as int) + 1: 'check-in arguments not one per line'
+        recorded.drop(1)
+    }
+
     def 'a stop that lands before check-in starts ends the launch and check-in is never started (startup race)'() {
         given:
         file('checkin-sleep').createNewFile()

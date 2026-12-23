@@ -1,10 +1,13 @@
 #!/bin/bash
 # Fake check-in gate for the launcher spec. Records "AGENT TURN" per call, then exits with the
 # code in checkin-exit (default 10, quest done). checkin-sleep: wait to be stopped instead, and
-# record the TERM it gets.
+# record the TERM it gets. checkin-argv: the last call's argument count, then one argument per
+# line, as received (before the optional leading --require-clock-out-receipt is set aside).
 set -euo pipefail
 d=$(dirname "$0")
 trap 'echo "$6" >> "$d/checkin-term"; exit 143' TERM
+printf '%s\n' "$#" "$@" > "$d/checkin-argv"
+if [[ $# -gt 0 && $1 == --require-clock-out-receipt ]]; then shift; fi
 printf '%s %s\n' "$4" "$6" >> "$d/checkins"
 if [[ -e "$d/checkin-sleep" ]]; then sleep 10 & wait $!; fi
 echo "$6" >> "$d/checkin-done"
