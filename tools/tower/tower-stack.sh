@@ -214,6 +214,16 @@ account() {
         # useradd follows local UID_MIN/GID_MIN settings: check what it actually made.
         [[ $mode == --dry-run ]] || check_account "$user" /usr/sbin/nologin /bin/false
     fi
+    if id -u "$user" >/dev/null 2>&1; then
+        # No SSH for wti-bot (James): an existing authorization file stops the run rather than being
+        # deleted, so whoever put it there can review it. Checked without following symlinks.
+        local bothome f
+        bothome=$(getent passwd "$user" | cut -d: -f6)
+        for f in "$bothome/.ssh/authorized_keys" "$bothome/.ssh/authorized_keys2"; do
+            [[ ! -e $f && ! -L $f ]] || die "$f exists, but $user must have no SSH access. Remove or review it by hand first."
+        done
+        say "ok: $user has no SSH authorized_keys file"
+    fi
     if [[ $mode == --apply ]] || id -u "$user" >/dev/null 2>&1; then
         if [[ $(passwd -S "$user" 2>/dev/null | awk '{print $2}') == L ]]; then
             say "ok: $user password is locked"
@@ -552,6 +562,12 @@ metrics() {
             # An existing policy-rc.d belongs to someone else: stop rather than replace or remove it.
             # Any existing entry, a dangling symlink included, stops the run. The file is created
             # exclusively (noclobber: O_EXCL), so it is ours once that succeeds.
+            # Its folders must be real, root-owned and not writable or ACL'd for anyone else.
+            local d
+            for d in /usr /usr/sbin; do
+                [[ -d $d && ! -L $d ]] || die "$d is missing or a symlink; review it by hand."
+                root_only "$d"
+            done
             [[ ! -e $policy_rc && ! -L $policy_rc ]] || die "$policy_rc already exists; remove or review it first."
             # Created 0600 (umask 077), filled, and only then made executable, so it is never
             # writable by anyone else, whatever umask the caller had.
