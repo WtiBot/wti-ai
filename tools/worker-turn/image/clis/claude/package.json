@@ -1,0 +1,6 @@
+{
+  "name": "wtibot-worker-claude-cli",
+  "private": true,
+  "description": "Claude Code for the wtibot-worker-claude image, pinned. npm ci checks every package against package-lock.json's sha512 integrity.",
+  "dependencies": { "@anthropic-ai/claude-code": "2.1.357" }
+}

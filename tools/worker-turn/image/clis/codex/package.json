@@ -1,0 +1,6 @@
+{
+  "name": "wtibot-worker-codex-cli",
+  "private": true,
+  "description": "Codex CLI for the wtibot-worker-codex image, pinned. npm ci checks every package against package-lock.json's sha512 integrity.",
+  "dependencies": { "@openai/codex": "0.180.0" }
+}
