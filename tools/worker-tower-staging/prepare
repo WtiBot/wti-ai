@@ -19,8 +19,8 @@ done
 [[ -x /usr/bin/podman && ! -L /usr/bin/podman && $(stat -c %u -- /usr/bin/podman) == 0 ]] &&
     (( (8#$(stat -c %a -- /usr/bin/podman) & 022) == 0 )) || fail 'untrusted Podman path'
 for pair in \
-    wtibot-launch:ba142d337d44717df4eabc75afaeb33bf99eb8a5 \
-    check-in:b046b733e87fcbfd9eb0818bcb95fa3bb6d1aa01 \
+    wtibot-launch:9c4aa3f86c77477abd7f7c5a9a2f19d33e878646 \
+    check-in:276a53e8b0ee08fde212d4669fe65abe5c9a8f38 \
     container-runner:d91ccb80c2a1bcd2b0aae40ace79bf3672c7955b; do
     name=${pair%%:*}
     [[ -f $src/$name && ! -L $src/$name && $(git hash-object --no-filters -- "$src/$name") == "${pair#*:}" ]] ||
@@ -52,6 +52,7 @@ CHECKIN=/usr/lib/wtibot/check-in
 HOST=/usr/lib/wtibot/tower-synthetic-host
 RUNNER=/usr/lib/wtibot/container-runner
 REPORTER=-
+REQUIRE_CLOCK_OUT_RECEIPT=true
 IMAGE=localhost/wtibot-worker-stand-in@sha256:19cc33039ba84807805d5f8f943e5c18bd587d58461278e104c5c4aacc1fe277
 NETWORK=none
 MAX_AGE_SECONDS=30

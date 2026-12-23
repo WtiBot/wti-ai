@@ -39,6 +39,7 @@ set -e
 [[ "$*" == '--remote=false container exists -- wtibot-synthetic-worker-11111111' ]]
 cd -- "$(dirname -- "$0")"
 echo called >> probes
+[[ -f forged ]] && cat forged
 exit "$(cat podman-result)"
 '''
         assert podman.setExecutable(true)
@@ -68,6 +69,18 @@ exit "$(cat podman-result)"
 
     String hash(String text) {
         MessageDigest.getInstance('SHA-256').digest(text.getBytes('UTF-8')).encodeHex().toString()
+    }
+
+    // Test-only contract mirroring PR #1's stated strict rule; not a substitute for check-in.
+    static final Set<String> RECEIPT_KEYS = ['closed', 'exitCode', 'revision', 'runId', 'turnId', 'workerId'] as Set
+    boolean strictReceipt(String out, int status) {
+        def lines = out.readLines()
+        if (lines.size() != 1) return false
+        def v
+        try { v = new JsonSlurper().parseText(lines[0]) } catch (ignored) { return false }
+        v instanceof Map && v.keySet() == RECEIPT_KEYS && v.closed == true &&
+            v.exitCode instanceof Integer && v.exitCode == status &&
+            v.revision == rev && v.runId == run && v.turnId == turn && v.workerId == worker
     }
 
     String writtenSnapshot() {
@@ -110,14 +123,19 @@ exit "$(cat podman-result)"
 
         when:
         transcript()
+        root.resolve('forged').toFile().text =
+            """{"closed":true,"exitCode":0,"revision":"$rev","runId":"$run","turnId":"$turn","workerId":"$worker"}\n"""
         def close = call(['clock-out', worker, run, turn, rev, '10'])
 
         then:
         close.rc == 0
+        strictReceipt(close.text, 10)
+        !strictReceipt(close.text, 0)
+        inspect().workerId == worker && inspect().runnerExit == 10
         inspect().phase == 'closed' && inspect().cleanup == 'confirmed'
         root.resolve('probes').toFile().readLines() == ['called']
         call(['revision', worker, run]).rc != 0
-        call(['clock-out', worker, run, turn, rev, '10']).rc != 0
+        with(call(['clock-out', worker, run, turn, rev, '10'])) { rc != 0 && text == '' }
     }
 
     def 'bad digest and foreign assignment cannot authorize'() {
@@ -140,8 +158,13 @@ exit "$(cat podman-result)"
         if (line != null) transcript(line)
         root.resolve('podman-result').toFile().text = podmanRc
 
-        expect:
-        call(['clock-out', worker, run, turn, rev, exitCode]).rc != 0
+        when:
+        def r = call(['clock-out', worker, run, turn, rev, exitCode])
+
+        then:
+        r.rc != 0
+        r.text == ''
+        !strictReceipt(r.text, exitCode as int)
         inspect().phase == 'unresolved' && inspect().cleanup == 'unknown'
         call(['revision', worker, run]).rc != 0
         call(['clock-out', worker, run, turn, rev, '10']).rc != 0

@@ -89,9 +89,15 @@ clock-out)
             timeout -k 1s 3s "$runtime" --remote=false container exists -- "$name" 9<&- >/dev/null 2>&1 || status=$?
     fi
     if ((status==1)); then phase=closed; cleanup=confirmed; else phase=unresolved; cleanup=unknown; fi
-    write_record "$(jq -c --arg p "$phase" --arg c "$cleanup" --arg code "$code" \
-        '.phase=$p|.cleanup=$c|.runnerExit=($code|tonumber)' "$record")"
+    write_record "$(jq -c --arg p "$phase" --arg c "$cleanup" --arg code "$code" --arg w "$worker" \
+        '.phase=$p|.cleanup=$c|.runnerExit=($code|tonumber)|.workerId=$w' "$record")"
     [[ $phase == closed ]] || fail unresolved
+    # Receipt only from the persisted, re-read close record; never from runtime or transcript output.
+    jq -aces --arg r "$run" --arg t "$turn" --arg v "$revision" --arg w "$worker" '
+        select(length==1) | .[0]
+        | select(.phase=="closed" and .cleanup=="confirmed" and (.runnerExit|type)=="number"
+                 and .runId==$r and .turnId==$t and .revision==$v and .workerId==$w)
+        | {closed:true, exitCode:.runnerExit, revision, runId, turnId, workerId}' "$record" || fail receipt
     ;;
 *) fail action ;;
 esac

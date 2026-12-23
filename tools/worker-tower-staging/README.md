@@ -13,8 +13,8 @@ running either command. No enrollment, board changes, model calls, credentials,
 service, or automatic installation. The scripts use stock root-owned paths, not
 a production path override. Never adopt an existing setup or unresolved run.
 
-Source pins: WtiBot/wti-ai #1 `4d94fcb5e3b3a6b873748ef3390746a2fff014ef`
-(unmodified launcher, gate and runner); #5 `9cd69075e0ecd2f0c9082d30a99a8bdd2205cd80`
+Source pins: WtiBot/wti-ai #1 `79e0ea814a785302f7385f6fab2083f950a28a4d`
+(stock launcher, gate and runner; the fixture requires a bound close receipt); #5 `9cd69075e0ecd2f0c9082d30a99a8bdd2205cd80`
 (fixed stand-in worker), #8 `126dd00ccfd8a2ff8fdfec687582cf0b624329ab`
 (synthetic HOST contract precedent); #10 `8b48e6a21446ad2a5dd5a27d85283aca6f0e6762`
 (separate MSI reporter boundary, **not** invoked here). `REPORTER=-`.

@@ -43,6 +43,7 @@ CHECKIN=/usr/lib/wtibot/check-in
 HOST=/usr/lib/wtibot/tower-synthetic-host
 RUNNER=/usr/lib/wtibot/container-runner
 REPORTER=-
+REQUIRE_CLOCK_OUT_RECEIPT=true
 IMAGE=$image
 NETWORK=none
 MAX_AGE_SECONDS=30
