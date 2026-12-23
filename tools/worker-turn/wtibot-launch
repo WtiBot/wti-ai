@@ -67,7 +67,8 @@ protected_file() {
     local owner mode
     [[ $1 == /* && -f $1 && ! -L $1 ]] || return 1
     owner=$(stat -c '%u' -- "$1") && mode=$(stat -c '%a' -- "$1") || return 1
-    trusted_owner "$owner" && (( (8#$mode & 022) == 0 )) && protected_parents "$1"
+    # No group/world write and no setuid/setgid: a helper must run as the calling account, never above it.
+    trusted_owner "$owner" && (( (8#$mode & 06022) == 0 )) && protected_parents "$1"
 }
 protected() { [[ -x $1 ]] && protected_file "$1"; }
 
@@ -274,7 +275,10 @@ for (( n = 1; n <= max_turns; n++ )); do
     fi
     # A container still running for this agent would make the runner refuse (73) only after the host
     # admitted the turn. Check before admission instead, so no turn is admitted while one is live.
-    if ! live=$(timeout -k 1s 10s "$runtime" ps -q --filter "name=^wtibot-${agent//./\\.}-[0-9a-f]{8}\$" 2>/dev/null); then
+    # Same scrubbed environment as the runner's podman (env -i), so no inherited CONTAINER_HOST or
+    # connection setting can point this check at a different engine.
+    if ! live=$(env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+            timeout -k 1s 10s "$runtime" ps -q --filter "name=^wtibot-${agent//./\\.}-[0-9a-f]{8}\$" 2>/dev/null); then
         record blocked "" 'could not ask podman whether a container is still running'
         die 'could not ask podman whether a container is still running; nothing was run' 69
     fi

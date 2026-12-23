@@ -244,6 +244,18 @@ class ContainerRunnerSpec extends Specification {
         !file('elsewhere').exists()
     }
 
+    def 'a setuid podman is refused (64) and never run'() {
+        given:
+        ['chmod', 'u+s', file('root/usr/bin/podman').path].execute().waitFor()
+
+        when:
+        def result = run()
+
+        then:
+        result.code == 64
+        calls().isEmpty()
+    }
+
     def 'without its own 0700 runtime folder the runner refuses (69) and podman is never called'() {
         given:
         def runtimeDir = file("root/run/user/${['id', '-u'].execute().text.trim()}")
