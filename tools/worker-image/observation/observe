@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Test only. CWD is the trusted harness's private runs directory.
+set -euo pipefail
+export LC_ALL=C
+umask 077
+refuse() { exit 75; }
+exec 2>/dev/null  # diagnostics from tools must never carry input
+[[ $# == 3 ]] || refuse
+run=$1 turn=$2 pin=$3
+[[ $run =~ ^synthetic-worker-[0-9]{8}t[0-9]{6}z-[0-9a-f]{8}$ &&
+   $turn =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ &&
+   $pin =~ ^sha256:[0-9a-f]{64}$ ]] || refuse
+[[ $(stat -c '%u:%a' .) == "$EUID:700" ]] || refuse
+log=$run.$turn.log
+private() {
+    [[ ! -L $1 && -f $1 && $(stat -c '%u:%a:%h' -- "$1") == "$EUID:600:1" ]]
+}
+# Trusted harness publishes the current admission atomically after verifying
+# image, process identity and the exclusively created log. No worker access.
+private current && private "$log" || refuse
+(( $(stat -c %s current) <= 512 )) || refuse
+IFS=' ' read -r state worker quest active uuid digest deadline pid ticks inode < current || refuse
+[[ $deadline =~ ^[1-9][0-9]{9}$ && $pid =~ ^[1-9][0-9]{0,7}$ &&
+   $ticks =~ ^[0-9]+$ && $inode =~ ^[0-9]+:[0-9]+$ ]] || refuse
+live() {
+    local now
+    now=$(date +%s) || return 1
+    (( now < deadline && deadline <= now + 30 )) || return 1
+    private current && private "$log" &&
+        cmp -s current <(printf 'admitted-running synthetic-worker synthetic-add %s %s %s %s %s %s %s\n' \
+            "$run" "$turn" "$pin" "$deadline" "$pid" "$ticks" "$inode") &&
+        [[ $(stat -c '%d:%i' "$log") == "$inode" ]] &&
+        [[ $(awk '$3 ~ /^[RS]$/ {print $22}' "/proc/$pid/stat") == "$ticks" ]]
+}
+live || refuse
+exec 4<"$log" || refuse
+[[ $(stat -Lc '%d:%i' /proc/self/fd/4) == "$inode" ]] || refuse
+# Read one byte at a time. Stop on the first mismatch, including early LF,
+# embedded NUL or premature EOF. No transcript is passed to a subprocess.
+marker=$'synthetic-add progress subtotal=39\n'
+for ((i=0; i<${#marker}; i++)); do
+    IFS= read -r -d '' -n 1 byte <&4 && [[ $byte == "${marker:i:1}" ]] || refuse
+done
+exec 4<&-
+mkdir -- "$run.$turn.progress-claimed" || refuse
+live || refuse
+printf '{"type":"synthetic.progress","workerId":"synthetic-worker","questId":"synthetic-add","runId":"%s","turnId":"%s","step":1}\n' "$run" "$turn"

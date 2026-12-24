@@ -1,0 +1,36 @@
+FROM docker.io/library/gradle:8.14.3-jdk21@sha256:21bd311ed01360c189b8870c6b6e988199ff10f72d445d02fb39d3cff9da91d7 AS build
+USER gradle
+WORKDIR /home/gradle
+ENV HOME=/home/gradle GRADLE_USER_HOME=/home/gradle/cache
+CMD ["gradle", "--version"]
+
+FROM ghcr.io/jqlang/jq:1.7.1@sha256:096b83865ad59b5b02841f103f83f45c51318394331bf1995e187ea3be937432 AS parser
+FROM scratch AS stand-in
+# Start with fresh image metadata so the Gradle base volume cannot be inherited.
+COPY --from=build / /
+ENV PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/gradle
+USER gradle
+WORKDIR /work
+COPY --from=parser /jq /usr/local/bin/jq
+COPY stand-in /opt/stand-in
+ENTRYPOINT ["/bin/bash", "/opt/stand-in"]
+CMD []
+
+FROM stand-in AS stand-in-midturn
+COPY stand-in-midturn /opt/stand-in-midturn
+ENTRYPOINT ["/bin/bash", "/opt/stand-in-midturn"]
+CMD []
+
+FROM docker.io/library/node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e AS node
+FROM build AS cli
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules/npm /opt/npm
+ENV PATH="/home/gradle/.local/bin:${PATH}"
+
+FROM cli AS codex
+RUN node /opt/npm/bin/npm-cli.js install --global --prefix "$HOME/.local" --ignore-scripts --no-audit --no-fund @openai/codex@0.115.0 && codex --version
+CMD ["codex", "--version"]
+
+FROM cli AS claude
+RUN node /opt/npm/bin/npm-cli.js install --global --prefix "$HOME/.local" --ignore-scripts --no-audit --no-fund @anthropic-ai/claude-code@2.1.80 && claude --version
+CMD ["claude", "--version"]

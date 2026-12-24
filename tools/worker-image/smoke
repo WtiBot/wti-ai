@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -euo pipefail
+fail() { echo "$*" >&2; exit 1; }
+(( $# == 0 )) || fail "usage: tools/worker-image/smoke"
+command -v podman >/dev/null || fail "Local rootless Podman required"
+engine() { podman --remote=false "$@"; }
+(( EUID != 0 )) && [[ $(engine info --format '{{.Host.Security.Rootless}}') == true ]] ||
+    fail "Run as a non-root user with rootless Podman"
+
+cd -- "$(dirname -- "$0")"
+command -v timeout >/dev/null || fail "GNU timeout required"
+bounded() { timeout -k 2s 10s podman --remote=false "$@"; }
+# Resolve the reserved name only with our independent label, even after a lost reply.
+owned_id() {
+    local record id
+    record=$(bounded container inspect --format '{{.Id}} {{index .Config.Labels "wti.smoke"}}' "$name") || return 1
+    id=${record%% *}
+    [[ $id =~ ^[0-9a-f]{64}$ && $record == "$id $token" ]] || return 1
+    echo "$id"
+}
+
+scratch=$(mktemp -d)
+name=
+cid=
+started=false
+cleanup() {
+    local rc=$? status attempt
+    trap - EXIT
+    trap '' INT TERM HUP
+    if [[ -n $name && -z $cid ]]; then
+        for attempt in 1 2 3; do
+            cid=$(owned_id 2>/dev/null) && break
+            sleep 1
+        done
+        if [[ -z $cid ]]; then
+            echo "Creation unresolved for $name, verify manually before retry" >&2
+            rc=1
+        fi
+    fi
+    if [[ -n $cid ]]; then
+        if $started; then bounded stop --time 5 "$cid" >/dev/null || rc=1; fi
+        bounded rm --force "$cid" >/dev/null || rc=1
+        status=0
+        bounded container exists "$cid" || status=$?
+        if (( status != 1 )); then
+            echo "Removal unverified for $cid" >&2
+            rc=1
+        else
+            echo "Verified removal of $cid"
+        fi
+    fi
+    rm -f -- "$scratch/image"
+    rmdir -- "$scratch"
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# Send only the reviewed recipe and an empty context.
+engine build --http-proxy=false --target build --iidfile "$scratch/image" -f - "$scratch" < Containerfile
+token=$(cat /proc/sys/kernel/random/uuid)
+nonce=$(cat /proc/sys/kernel/random/uuid)
+[[ -n $token && -n $nonce ]] || fail "Missing smoke identifiers"
+name=wti-smoke-$nonce
+echo "Creating $name"
+timeout -k 2s 30s podman --remote=false create --name "$name" --label "wti.smoke=$token" \
+    --pull=never --network=none --http-proxy=false \
+    --image-volume=ignore --cap-drop=all --security-opt=no-new-privileges \
+    --user gradle --entrypoint /bin/sleep "$(<"$scratch/image")" 180 >/dev/null
+cid=$(owned_id) || fail "Cannot confirm ownership of $name"
+mounts=$(bounded container inspect --format '{{len .Mounts}}' "$cid") ||
+    fail "Cannot inspect mounts for $cid"
+[[ $mounts == 0 ]] || fail "Unexpected mounts (possible host binds) on $cid, refusing start"
+echo "Starting $cid"
+started=true
+engine start "$cid" >/dev/null
+engine exec -i "$cid" bash -eu <<'FIXTURE'
+test "$(id -u)" != 0
+test ! -S /var/run/docker.sock
+test ! -S /run/podman/podman.sock
+cd "$(mktemp -d)"
+echo "rootProject.name = 'synthetic'" > settings.gradle
+echo "plugins { id 'java' }" > build.gradle
+mkdir -p src/main/java
+cat > src/main/java/Proof.java <<'JAVA'
+public class Proof {
+    public static void main(String[] args) {
+        if (Runtime.version().feature() != 21) throw new AssertionError();
+        System.out.println("synthetic-ok");
+    }
+}
+JAVA
+gradle --offline --no-daemon --max-workers=2 build
+test "$(java -cp build/classes/java/main Proof)" = synthetic-ok
+echo "Synthetic Java build passed"
+FIXTURE
