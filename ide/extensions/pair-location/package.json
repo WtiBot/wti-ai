@@ -38,7 +38,8 @@
     ]
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --disable-warning=ExperimentalWarning --experimental-transform-types --test test/bridge.test.ts"
   },
   "devDependencies": {
     "@types/node": "20.17.30",

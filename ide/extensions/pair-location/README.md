@@ -37,3 +37,23 @@ bash reveal.sh /path/to/private-exchange path/to/File.java 42 1 42 14
 The extension defaults to off. A dedicated, loopback-only pairing launcher
 may set `WTI_PAIR_AUTOSTART=1`. Opening that workspace will then begin
 sharing immediately, with the same visible status and stop control.
+
+## Local launch
+
+On the MSI (or another Linux host with rootless Podman), build the plugin
+using the pinned package dependencies and Node 24. Then run
+`bash run-theia.sh` with these environment variables:
+
+- `WTI_THEIA_IMAGE`: an existing local WTI Theia image.
+- `WTI_PAIR_CHECKOUT`: the trusted existing Git checkout to display.
+- `WTI_PAIR_SESSION_PARENT`: an existing private (0700) session folder on the same computer.
+- `WTI_PAIR_PORT`: optional, defaults to 1772; only loopback is published.
+- `WTI_PAIR_MODE`: optional; defaults to `ro`. Set `rw` only when you want to edit the mounted checkout.
+
+Open the local URL and trust only the intended workspace when prompted.
+The launcher prints the private exchange and the container stop command.
+The workspace can be read-only for the first test; opening and selecting
+files does not require write access. No home directories or credentials
+are mounted by this helper. Click **Pairing on** to stop sharing without
+stopping Theia. Each launch makes a new exchange so stale requests cannot
+leak into a later pairing session.
