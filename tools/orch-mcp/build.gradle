@@ -1,0 +1,53 @@
+import java.security.MessageDigest
+
+plugins {
+    id 'application'
+    id 'groovy'
+}
+
+repositories { mavenCentral() }
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(17) }
+}
+
+application { mainClass = 'wti.ai.orch.mcp.OrchMcp' }
+
+dependencies {
+    implementation 'com.google.code.gson:gson:2.10.1'
+    testImplementation 'org.spockframework:spock-core:2.4-groovy-3.0'
+    testImplementation 'org.codehaus.groovy:groovy-json:3.0.25'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+    systemProperty 'orchMcp.runtimeClasspath', sourceSets.main.runtimeClasspath.asPath
+}
+
+configurations { sqliteJdbc }
+
+dependencies {
+    sqliteJdbc('org.xerial:sqlite-jdbc:3.55.0.0') { transitive = false }
+    runtimeOnly('org.xerial:sqlite-jdbc:3.55.0.0') { transitive = false }
+}
+
+def expectedSqliteJar = 'e3c658125a6faf6399baa84bb4418c739f4eab8266be9648c0c1a0df97ec2c0f'
+tasks.register('verifySqliteJdbc') {
+    inputs.files(configurations.sqliteJdbc)
+    doLast {
+        def digest = MessageDigest.getInstance('SHA-256')
+        configurations.sqliteJdbc.singleFile.withInputStream { input ->
+            def buffer = new byte[16384]
+            for (int n; (n = input.read(buffer)) != -1;) { digest.update(buffer, 0, n) }
+        }
+        if (digest.digest().encodeHex().toString() != expectedSqliteJar) {
+            throw new GradleException('SQLite JDBC artifact does not match its pinned checksum')
+        }
+    }
+}
+
+tasks.named('test') {
+    dependsOn 'verifySqliteJdbc'
+    systemProperty 'orchMcp.testClasspath', sourceSets.test.runtimeClasspath.asPath
+}
+tasks.named('startScripts') { dependsOn 'verifySqliteJdbc' }
