@@ -5,6 +5,7 @@ import spock.lang.TempDir
 import spock.lang.Unroll
 
 import java.nio.file.Path
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 class WorkerLogBridgeSpec extends Specification {
@@ -18,6 +19,16 @@ class WorkerLogBridgeSpec extends Specification {
     Map receipt = target + [action: 'admission', confirmed: true,
         runId: '22222222-2222-4222-8222-222222222222', turnId: '33333333-3333-4333-8333-333333333333',
         revision: '17', snapshotSha256: 'a' * 64, exitCode: null, cleanup: null]
+
+    String nativeRun = 'worker-1-20261223t141502z-0a1b2c3d'
+
+    String expectedOp(Map r, String state) {
+        // Mirrors the unchanged emit key: compact JSON array of plain ASCII fields, SHA-256, v8-shaped UUID.
+        def key = '[' + ['wti-ai/dispatcher-log/v1', r.boardId, r.logId, r.workerId, r.enrollmentId,
+                         r.runId, r.turnId, state].collect { '"' + it + '"' }.join(',') + ']'
+        def d = MessageDigest.getInstance('SHA-256').digest(key.getBytes('UTF-8')).encodeHex().toString()
+        "${d[0..7]}-${d[8..11]}-8${d[13..15]}-8${d[17..19]}-${d[20..31]}".toString()
+    }
 
     void setup() {
         binding = scratch.resolve('binding.json').toFile()
@@ -154,5 +165,75 @@ if [[ $mode == extra ]]; then echo '{"ignored":true}'; fi
 
         where:
         mode << ['fail', 'wrong', 'extra', 'bad-revision']
+    }
+
+    def 'stock launcher run ID is accepted for the bound worker; UUID operation key is unchanged'() {
+        when:
+        def uuidAdmit = invoke(receipt)
+        def stockAdmit = invoke(receipt + [runId: nativeRun])
+        def stockClose = invoke(closeReceipt([runId: nativeRun]))
+
+        then:
+        uuidAdmit.status == 0
+        uuidAdmit.stdout == 'recorded ' + expectedOp(receipt, 'admitted')
+        stockAdmit.status == 0
+        stockAdmit.stdout == 'recorded ' + expectedOp(receipt + [runId: nativeRun], 'admitted')
+        stockAdmit.stdout != uuidAdmit.stdout
+        stockClose.status == 0
+        rows().size() == 3
+        rows().count { it.text.contains(" run=${nativeRun} turn=${receipt.turnId} ") } == 2
+    }
+
+    def 'stock launcher run ID replays exact operation and text after lost acknowledgement'() {
+        given:
+        def stock = receipt + [runId: nativeRun]
+
+        when:
+        fixture.text = 'lost'
+        def lost = invoke(stock)
+        fixture.text = 'ok'
+        def firstAck = invoke(stock)
+        def replay = invoke(stock)
+
+        then:
+        lost.status == 75
+        lost.stderr == 'reporter not confirmed: ' + expectedOp(stock, 'admitted')
+        firstAck.status == 0
+        firstAck == replay
+        firstAck.stdout == 'recorded ' + expectedOp(stock, 'admitted')
+        rows().size() == 1
+        rows()[0].operationId == expectedOp(stock, 'admitted')
+        rows()[0].text.contains(" run=${nativeRun} ")
+        scratch.resolve('calls').toFile().text == 'xxx'
+    }
+
+    @Unroll
+    def 'refuses run ID with #reason before invoking the reporter'() {
+        expect:
+        invoke(receipt + [runId: runId]).status == 64
+        !scratch.resolve('calls').toFile().exists()
+
+        where:
+        reason                       | runId
+        'another worker prefix'      | 'worker-2-20261223t141502z-0a1b2c3d'
+        'bound worker not at start'  | 'x-worker-1-20261223t141502z-0a1b2c3d'
+        'truncated worker prefix'    | 'worker-20261223t141502z-0a1b2c3d'
+        'extended worker prefix'     | 'worker-1-1-20261223t141502z-0a1b2c3d'
+        'no worker prefix'           | '20261223t141502z-0a1b2c3d'
+        'worker-prefixed UUID'       | 'worker-1-22222222-2222-4222-8222-222222222222'
+        'uppercase separators'       | 'worker-1-20261223T141502Z-0a1b2c3d'
+        'uppercase hex'              | 'worker-1-20261223t141502z-0A1B2C3D'
+        'short hex'                  | 'worker-1-20261223t141502z-0a1b2c3'
+        'long hex'                   | 'worker-1-20261223t141502z-0a1b2c3d4'
+        'trailing text'              | 'worker-1-20261223t141502z-0a1b2c3d-x'
+        'trailing newline'           | 'worker-1-20261223t141502z-0a1b2c3d\n'
+        'leading newline'            | '\nworker-1-20261223t141502z-0a1b2c3d'
+        'embedded newline'           | 'worker-1-20261223t141502z\n-0a1b2c3d'
+        'trailing space'             | 'worker-1-20261223t141502z-0a1b2c3d '
+        'impossible month'           | 'worker-1-20261323t141502z-0a1b2c3d'
+        'impossible hour'            | 'worker-1-20261223t241502z-0a1b2c3d'
+        'missing time'               | 'worker-1-20261223-0a1b2c3d'
+        'empty string'               | ''
+        'non-string'                 | 20261223
     }
 }

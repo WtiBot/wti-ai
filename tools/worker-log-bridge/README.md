@@ -42,9 +42,10 @@ The receipt must repeat those exact five fields and supply all of the following:
 | action | confirmed | runId / turnId / revision | snapshotSha256 | cleanup | exitCode |
 | --- | --- | --- | --- | --- | --- |
 | enroll | true, after durable enrollment | null / null / null | null | null | null |
-| admission | true, after validated durable admission | UUID / UUID / safe ID | lowercase SHA-256 | null | null |
-| clock-out | whether authoritative close is confirmed | UUID / UUID / safe ID | null | `confirmed` or `unknown` | integer 0–255 |
+| admission | true, after validated durable admission | launcher run ID / UUID / safe ID | lowercase SHA-256 | null | null |
+| clock-out | whether authoritative close is confirmed | launcher run ID / UUID / safe ID | null | `confirmed` or `unknown` | integer 0–255 |
 
+A launcher run ID may be a UUID or the stock form `<worker>-YYYYMMDDtHHMMSSz-<8 lowercase hex>`, with the exact bound worker prefix.
 Safe IDs are 1–80 ASCII letters, digits, periods, colons, underscores or
 hyphens, and UUID letters are lowercase. Unknown fields and unsure
 enroll/admission claims are refused before reporting. Failures of the worker
