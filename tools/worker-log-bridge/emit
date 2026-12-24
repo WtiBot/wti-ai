@@ -46,6 +46,10 @@ event=$(jq -cen --argjson raw "$receipt" --argjson rawBinding "$binding_json" '
        | if $r.action=="admission" then
            select($r.confirmed and ($r.snapshotSha256|digest) and $r.cleanup==null and $r.exitCode==null)
            | {state:"admitted",detail:(" snapshot="+$r.snapshotSha256)}
+         elif $r.action=="synthetic.progress" then
+           select($b.workerId=="synthetic-worker" and $r.confirmed and ($r.snapshotSha256|digest)
+             and $r.cleanup==null and $r.exitCode==null)
+           | {state:"progress",detail:" step=synthetic-add subtotal=39"}
          elif $r.action=="clock-out" then
            select($r.snapshotSha256==null and ($r.exitCode|code)
              and ($r.cleanup=="confirmed" or $r.cleanup=="unknown"))

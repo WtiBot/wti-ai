@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Trusted dispatcher fixture only: bind one host-observed marker to its already verified admission.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/bin:/bin
+umask 077
+die() { printf '%s\n' 'invalid or unbound synthetic progress' >&2; exit 64; }
+[[ $# == 1 && $1 == /* && -f $1 && ! -L $1 ]] || die
+read -r owner mode < <(stat -c '%u %a' -- "$1") || die
+[[ ( $owner == 0 || $owner == "$EUID" ) && $mode =~ ^[0-7]{3,4}$ ]] &&
+    (( (8#$mode & 022) == 0 )) || die
+admission=$(head -c 2049 -- "$1" | jq -Rs . 2>/dev/null) || die
+observation=$(timeout -k 1s 5s head -c 2049 | jq -Rs . 2>/dev/null) || die
+jq -cen --argjson admission "$admission" --argjson observation "$observation" '
+    def id: type=="string" and test("\\A[A-Za-z0-9_.:-]{1,80}\\z");
+    def uuid: type=="string" and test("\\A[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\z");
+    def sha: type=="string" and test("\\A[0-9a-f]{64}\\z");
+    ($admission | select(utf8bytelength<=2048) | fromjson) as $a
+    | ($observation | select(utf8bytelength<=2048) | fromjson) as $o
+    | select(($a|keys)==["action","boardId","boardKind","cleanup","confirmed","enrollmentId","exitCode","logId","revision","runId","snapshotSha256","turnId","workerId"])
+    | select(($o|keys)==["questId","runId","step","turnId","type","workerId"])
+    | select($a.boardKind=="engineering" and ($a.boardId|id) and ($a.logId|id)
+         and ($a.enrollmentId|uuid) and ($a.revision|id) and ($a.snapshotSha256|sha)
+         and $a.action=="admission" and $a.confirmed==true and $a.cleanup==null and $a.exitCode==null
+         and $a.workerId=="synthetic-worker" and ($a.turnId|uuid)
+         and ($a.runId|type=="string" and test("\\Asynthetic-worker-[0-9]{8}t[0-9]{6}z-[0-9a-f]{8}\\z")))
+    | select($o.type=="synthetic.progress" and $o.step==1 and $o.questId=="synthetic-add"
+         and $o.workerId==$a.workerId and $o.runId==$a.runId and $o.turnId==$a.turnId)
+    | $a + {action:"synthetic.progress"}
+' 2>/dev/null || die

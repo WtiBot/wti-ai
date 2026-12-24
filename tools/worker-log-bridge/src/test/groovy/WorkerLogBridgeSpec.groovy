@@ -236,4 +236,80 @@ if [[ $mode == extra ]]; then echo '{"ignored":true}'; fi
         'empty string'               | ''
         'non-string'                 | 20261223
     }
+
+    private Map admittedSynthetic() {
+        binding.text = JsonOutput.toJson(target + [workerId: 'synthetic-worker'])
+        receipt + [workerId: 'synthetic-worker', runId: 'synthetic-worker-20261223t141502z-0a1b2c3d']
+    }
+
+    private Map observeProgress(Map admit, Map overrides = [:]) {
+        def admission = scratch.resolve('verified-admission.json').toFile()
+        admission.text = JsonOutput.toJson(admit)
+        def observation = [type: 'synthetic.progress', workerId: admit.workerId, questId: 'synthetic-add',
+            runId: admit.runId, turnId: admit.turnId, step: 1] + overrides
+        def child = new ProcessBuilder(new File(entry.parentFile, 'synthetic-progress-receipt').path,
+            admission.path).start()
+        child.outputStream.withWriter('UTF-8') { it.write(JsonOutput.toJson(observation)) }
+        def out = new StringBuffer()
+        def err = new StringBuffer()
+        child.consumeProcessOutput(out, err)
+        assert child.waitFor(25, TimeUnit.SECONDS)
+        child.waitForProcessOutput()
+        [status: child.exitValue(), stdout: out.toString().trim(), stderr: err.toString().trim()]
+    }
+
+    def 'one fixed observed progress signal is reported before closure and duplicate replay adds no row'() {
+        given:
+        def admit = admittedSynthetic()
+        def observation = observeProgress(admit)
+        assert observation.status == 0
+        def progress = new JsonSlurper().parseText(observation.stdout) as Map
+        assert progress == (admit + [action: 'synthetic.progress'])
+
+        when:
+        def admission = invoke(admit)
+        def report = invoke(progress)
+        def beforeClose = rows()
+        def repeated = invoke(progress)
+        def close = invoke(admit + [action: 'clock-out', snapshotSha256: null, exitCode: 10, cleanup: 'confirmed'])
+
+        then:
+        [admission.status, report.status, close.status] == [0, 0, 0]
+        repeated == report
+        beforeClose.size() == 2
+        beforeClose.any { it.text.contains('progress worker=synthetic-worker') &&
+            it.text.endsWith(' step=synthetic-add subtotal=39') }
+        !beforeClose.any { it.text.contains('clocked-out') }
+        rows().size() == 3
+        rows().count { it.text.contains(' step=synthetic-add subtotal=39') } == 1
+        rows()*.operationId.toSet().size() == 3
+    }
+
+    @Unroll
+    def 'observation join refuses mismatched or untrusted progress fields #overrides'() {
+        when:
+        def result = observeProgress(admittedSynthetic(), overrides)
+
+        then:
+        result.status == 64
+        result.stdout.empty
+        !result.stderr.contains('not-a-log-line')
+
+        where:
+        overrides << [[turnId: '22222222-2222-4222-8222-222222222222'],
+                      [runId: 'synthetic-worker-20261223t141502z-ffffffff'],
+                      [workerId: 'some-other-worker'], [questId: 'other'], [step: 2],
+                      [type: 'worker.message'], [text: 'not-a-log-line']]
+    }
+
+    @Unroll
+    def 'bridge refuses a progress report that is not explicitly scoped #overrides'() {
+        expect:
+        invoke(receipt + [action: 'synthetic.progress'] + overrides).status == 64
+        rows().empty
+
+        where:
+        overrides << [[:], [confirmed: false], [cleanup: 'confirmed'],
+                      [exitCode: 10], [snapshotSha256: null]]
+    }
 }

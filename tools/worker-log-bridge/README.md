@@ -43,6 +43,7 @@ The receipt must repeat those exact five fields and supply all of the following:
 | --- | --- | --- | --- | --- | --- |
 | enroll | true, after durable enrollment | null / null / null | null | null | null |
 | admission | true, after validated durable admission | launcher run ID / UUID / safe ID | lowercase SHA-256 | null | null |
+| synthetic.progress | true, after the trusted fixture observer confirms the fixed first step | launcher run ID / UUID / safe ID | lowercase SHA-256 | null | null |
 | clock-out | whether authoritative close is confirmed | launcher run ID / UUID / safe ID | null | `confirmed` or `unknown` | integer 0–255 |
 
 A launcher run ID may be a UUID or the stock form `<worker>-YYYYMMDDtHHMMSSz-<8 lowercase hex>`, with the exact bound worker prefix.
@@ -79,3 +80,17 @@ the target's authenticated principal, not the label, establishes attribution.
 Synthetic verification (requires Java, Gradle, Bash, jq, GNU coreutils and Linux):
 `gradle -p tools/worker-log-bridge test`. Tests exercise the actual entry point
 and a disposable echo/retention fixture, with no credentials or service traffic.
+
+## Synthetic progress signal
+
+For the disposable observation harness only, pipe the exact fixed observer
+receipt into `synthetic-progress-receipt /trusted/verified-admission.json`,
+then send its output through `emit`. The admission file must already have
+been accepted by the dispatcher, not generated from worker output, and the
+observation must come from the independently attested #5 fixture observer.
+The caller must hold the verified admission and progress ordering across
+the join and use the same exact target as the other lifecycle events.
+The helper joins run, turn, worker and fixed quest, and the bridge chooses
+the fixed report text. Worker transcripts, arbitrary messages and unverified
+signals are not inputs. This is a synthetic path, not a production progress
+grant, and the bridge cannot make a completed observation live again.
