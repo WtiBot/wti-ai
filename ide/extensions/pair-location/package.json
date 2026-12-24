@@ -1,0 +1,48 @@
+{
+  "name": "pair-location",
+  "displayName": "WTI Pair Location",
+  "description": "Share editor coordinates with a local pairing partner.",
+  "publisher": "wti",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "vscode": "^1.82.0"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onCommand:wti.pair.start",
+    "onCommand:wti.pair.stop",
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "wti.pair.start",
+        "title": "WTI Pair: Start Sharing Editor Location"
+      },
+      {
+        "command": "wti.pair.stop",
+        "title": "WTI Pair: Stop Sharing Editor Location"
+      }
+    ]
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "20.17.30",
+    "@types/vscode": "1.82.0",
+    "typescript": "5.9.3"
+  }
+}
