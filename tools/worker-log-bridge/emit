@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# This executable belongs to the trusted dispatcher, never the worker.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/bin:/bin
+umask 077
+die() { printf '%s\n' "$2" >&2; exit "$1"; }
+[[ $# == 2 ]] || die 64 'usage: emit /trusted/binding.json /trusted/reporter'
+binding=$1 reporter=$2
+trusted_file() {
+  [[ $1 == /* && -f $1 && ! -L $1 && -r $1 ]] || return 1
+  local owner mode
+  read -r owner mode < <(stat -c '%u %a' -- "$1") || return 1
+  [[ $mode =~ ^[0-7]{3,4}$ && ( $owner == 0 || $owner == "$EUID" ) ]] &&
+    (( (8#$mode & 022) == 0 ))
+}
+trusted_file "$binding" && trusted_file "$reporter" && [[ -x $reporter ]] ||
+  die 64 'untrusted dispatcher binding or reporter'
+binding_json=$(head -c 2049 -- "$binding" | jq -Rs . 2>/dev/null) || die 64 'cannot read dispatcher binding'
+# Reject a dropped NUL before shell substitution by encoding input in jq directly.
+receipt=$(timeout -k 1s 5s head -c 2049 | jq -Rs . 2>/dev/null) ||
+  die 64 'cannot read dispatcher receipt'
+event=$(jq -cen --argjson raw "$receipt" --argjson rawBinding "$binding_json" '
+   def id: type=="string" and test("\\A[A-Za-z0-9_.:-]{1,80}\\z");
+   def uuid: type=="string" and test("\\A[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\z");
+   # Stock launcher run ID: <bound workerId>-YYYYMMDDtHHMMSSz-<8 lowercase hex>. The worker
+   # prefix is compared literally (never spliced into a regex); the suffix is anchored by \A..\z.
+   def nativeRun($w): type=="string" and ($w|type)=="string" and startswith($w+"-")
+     and (.[($w|length)+1:] | test("\\A[0-9]{4}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])t([01][0-9]|2[0-3])[0-5][0-9][0-5][0-9]z-[0-9a-f]{8}\\z"));
+   def run($w): uuid or nativeRun($w);
+   def digest: type=="string" and test("\\A[0-9a-f]{64}\\z");
+   def code: type=="number" and .==floor and .>=0 and .<=255;
+   ($rawBinding|select(utf8bytelength<=2048)|fromjson) as $b
+   | ($raw|select(utf8bytelength<=2048)|fromjson) as $r
+   | select(($b|keys)==["boardId","boardKind","enrollmentId","logId","workerId"])
+   | select(($r|keys)==["action","boardId","boardKind","cleanup","confirmed","enrollmentId","exitCode","logId","revision","runId","snapshotSha256","turnId","workerId"])
+   | select($b.boardKind=="engineering" and $r.boardKind=="engineering"
+       and ($b.boardId|id) and ($b.logId|id) and ($b.workerId|id) and ($b.enrollmentId|uuid)
+       and $r.boardId==$b.boardId and $r.logId==$b.logId and $r.workerId==$b.workerId
+       and $r.enrollmentId==$b.enrollmentId and ($r.confirmed|type)=="boolean")
+   | if $r.action=="enroll" then
+       select($r.confirmed and $r.runId==null and $r.turnId==null and $r.revision==null
+          and $r.snapshotSha256==null and $r.cleanup==null and $r.exitCode==null)
+       | "enrolled" as $state | {state:$state, detail:""}
+     else
+       select(($r.runId|run($b.workerId)) and ($r.turnId|uuid) and ($r.revision|id))
+       | if $r.action=="admission" then
+           select($r.confirmed and ($r.snapshotSha256|digest) and $r.cleanup==null and $r.exitCode==null)
+           | {state:"admitted",detail:(" snapshot="+$r.snapshotSha256)}
+         elif $r.action=="synthetic.progress" then
+           select($b.workerId=="synthetic-worker" and $r.confirmed and ($r.snapshotSha256|digest)
+             and $r.cleanup==null and $r.exitCode==null)
+           | {state:"progress",detail:" step=synthetic-add subtotal=39"}
+         elif $r.action=="clock-out" then
+           select($r.snapshotSha256==null and ($r.exitCode|code)
+             and ($r.cleanup=="confirmed" or $r.cleanup=="unknown"))
+           | if $r.confirmed and $r.cleanup=="confirmed" and
+                  (([74,75,76,77,78]|index($r.exitCode))==null)
+             then {state:"clocked-out",detail:(" workerExit="+($r.exitCode|tostring))}
+             elif $r.cleanup=="unknown" or $r.confirmed==false
+             then {state:"unresolved",detail:"; reconcile dispatcher close and worker cleanup"}
+             else empty end
+         else empty end
+     end
+   | { key: (["wti-ai/dispatcher-log/v1",$b.boardId,$b.logId,$b.workerId,
+               $b.enrollmentId,$r.runId,$r.turnId,.state]|@json),
+       text: ("Bot(Dispatcher): "+.state+" worker="+$b.workerId+" enrollment="+$b.enrollmentId
+              + (if $r.turnId==null then "" else " run="+$r.runId+" turn="+$r.turnId
+                   +" revision="+$r.revision end) + .detail) }
+   | select((.text|utf8bytelength)<=512)
+' 2>/dev/null) || die 64 'invalid or out-of-scope dispatcher receipt'
+read -r digest _ < <(jq -rj .key <<<"$event" | sha256sum)
+op="${digest:0:8}-${digest:8:4}-8${digest:13:3}-8${digest:17:3}-${digest:20:12}"
+if ! reply=$(
+  {
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"wti-worker-log-bridge","version":"1"}}}'
+    printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    jq -c --arg op "$op" '{jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"record_log_report",arguments:{operationId:$op,text:.text}}}' <<<"$event"
+  } | (
+    for fd in /proc/self/fd/*; do
+      fd=${fd##*/}
+      if [[ $fd =~ ^[0-9]+$ ]] && ((fd>2)); then exec {fd}>&-; fi
+    done
+    exec timeout -k 1s 10s env -i PATH=/usr/bin:/bin LC_ALL=C "$reporter"
+  ) 2>/dev/null | head -c 8193 | jq -Rs . 2>/dev/null
+); then die 75 "reporter not confirmed: $op"; fi
+jq -en --argjson reply "$reply" --arg op "$op" '
+  $reply | select(utf8bytelength<=8192) | split("\n") | map(select(length>0)|fromjson)
+  | select(length==2)
+  | .[0].jsonrpc=="2.0" and .[0].id==1 and .[0].result.protocolVersion=="2024-11-05"
+    and .[0].error==null
+    and .[1].jsonrpc=="2.0" and .[1].id==2 and .[1].error==null and .[1].result.isError==false
+    and (.[1].result.content | length==1 and .[0].type=="text" and
+         (.[0].text|fromjson|.operationId==$op and .result=="recorded" and
+           (.revision|type=="string" and test("\\A[1-9][0-9]{0,18}\\z"))))
+' >/dev/null 2>&1 || die 75 "reporter not confirmed: $op"
+printf 'recorded %s\n' "$op"
