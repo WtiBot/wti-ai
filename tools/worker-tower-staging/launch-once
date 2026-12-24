@@ -33,7 +33,7 @@ pm() {
 [[ $(pm info --format '{{.Host.Security.Rootless}}') == true ]] || fail 'runner is not using local rootless Podman'
 containers=$(pm ps -a -q) || fail 'cannot inspect local container state'
 [[ -z $containers ]] || fail 'rootless storage contains existing containers; preserve them'
-digest=sha256:19cc33039ba84807805d5f8f943e5c18bd587d58461278e104c5c4aacc1fe277
+digest=sha256:7f09450e52e4d680a159e1fd1b13526042314c87d7b6f00b3d70e00dba827e45
 image="localhost/wtibot-worker-stand-in@$digest"
 pm image inspect "$image" | jq -e --arg digest "$digest" '
     length==1 and (.[0].Digest==$digest and ((.[0].Config.Volumes//{})|length==0))
