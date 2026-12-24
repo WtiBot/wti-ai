@@ -48,6 +48,7 @@ using the pinned package dependencies and Node 24. Then run
 - `WTI_PAIR_CHECKOUT`: the trusted existing Git checkout to display.
 - `WTI_PAIR_SESSION_PARENT`: an existing private (0700) session folder on the same computer.
 - `WTI_PAIR_PORT`: optional, defaults to 1772; only loopback is published.
+- `WTI_PAIR_JDK21`: optional path to a local JDK 21; mounted read-only for the Java language server, separate from project build settings.
 - `WTI_PAIR_MODE`: optional; defaults to `ro`. Set `rw` only when you want to edit the mounted checkout.
 
 Open the local URL and trust only the intended workspace when prompted.
