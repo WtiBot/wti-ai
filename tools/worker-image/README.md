@@ -68,9 +68,9 @@ caching and network policy are separate review work.
 
 ## One synthetic turn
 
-The optional `stand-in` target starts from the same build stage and copies
-from a fresh scratch image config and copies the pinned build filesystem, static jq and Bash
-fixture. The Gradle base volume is not inherited. It has no provider CLI layer. Run the local contract checks with
+The optional `stand-in` target starts with fresh scratch image metadata and
+copies the pinned build filesystem, static jq and the Bash fixture. It does
+not inherit a Gradle volume or include a provider CLI. Run the local checks with
 `tools/worker-image/test-stand-in` (Bash and jq). Build on a trusted rootless
 Podman host from the checkout root with a context containing just the script.
 
