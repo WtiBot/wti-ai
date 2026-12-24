@@ -1,0 +1,63 @@
+#!/bin/bash
+# Owner-only staging procedure. DO NOT run without explicit host approval.
+set -euo pipefail
+export PATH=/usr/bin:/bin LC_ALL=C
+umask 022
+fail() { printf 'STOP: %s\n' "$*" >&2; exit 1; }
+[[ $# == 1 && $1 == /* && $EUID == 0 ]] || fail 'run only as the approved root operator with the absolute path to the reviewed worker-turn source'
+src=$1
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+id -u wti-bot >/dev/null || fail 'wti-bot account is missing; do not provision it with this fixture'
+g=$(id -gn wti-bot)
+for p in / /usr /usr/bin /usr/lib /etc /var /var/lib; do
+    [[ -d $p && ! -L $p && $(stat -c %u -- "$p") == 0 ]] &&
+      (( (8#$(stat -c %a -- "$p") & 022) == 0 )) || fail "untrusted parent $p"
+done
+for p in /usr/bin/wtibot-launch /usr/lib/wtibot /etc/wtibot /var/lib/wtibot; do
+    [[ ! -e $p && ! -L $p ]] || fail "existing install, lock or unresolved state at $p; do not overwrite or adopt it"
+done
+[[ -x /usr/bin/podman && ! -L /usr/bin/podman && $(stat -c %u -- /usr/bin/podman) == 0 ]] &&
+    (( (8#$(stat -c %a -- /usr/bin/podman) & 022) == 0 )) || fail 'untrusted Podman path'
+for pair in \
+    wtibot-launch:9c4aa3f86c77477abd7f7c5a9a2f19d33e878646 \
+    check-in:276a53e8b0ee08fde212d4669fe65abe5c9a8f38 \
+    container-runner:d91ccb80c2a1bcd2b0aae40ace79bf3672c7955b; do
+    name=${pair%%:*}
+    [[ -f $src/$name && ! -L $src/$name && $(git hash-object --no-filters -- "$src/$name") == "${pair#*:}" ]] ||
+      fail "stock #1 source mismatch: $name"
+done
+# mkdir and noclobber enforce no replacement; partial failure belongs to the operator,
+# not an automatic cleanup/retry or fixture takeover. Keep original evidence intact.
+trap 'printf "%s\n" "STOP: preparation incomplete; preserve what exists and reconcile manually." >&2' ERR
+mkdir -- /usr/lib/wtibot /etc/wtibot /var/lib/wtibot
+mkdir -- /etc/wtibot/workers /var/lib/wtibot/{creds,work,locks}
+install -d -m 0700 -o wti-bot -g "$g" /var/lib/wtibot/creds/synthetic-worker \
+    /var/lib/wtibot/work/synthetic-worker /var/lib/wtibot/tower-staging-synthetic
+install -d -m 0755 -o wti-bot -g "$g" /var/lib/wtibot/{registrar,runs}
+newcopy() {
+    (set -C; cat -- "$1" > "$2")
+    chmod "$3" -- "$2"
+}
+newcopy "$src/wtibot-launch" /usr/bin/wtibot-launch 0755
+newcopy "$src/check-in" /usr/lib/wtibot/check-in 0755
+newcopy "$src/container-runner" /usr/lib/wtibot/container-runner 0755
+newcopy "$here/host" /usr/lib/wtibot/tower-synthetic-host 0755
+for lock in launch runner; do
+    newcopy /dev/null "/var/lib/wtibot/locks/synthetic-worker.$lock.lock" 0644
+done
+newcopy /dev/null /var/lib/wtibot/tower-staging-synthetic/one.lock 0600
+chown "wti-bot:$g" /var/lib/wtibot/tower-staging-synthetic/one.lock
+(set -C; cat > /etc/wtibot/workers/synthetic-worker.conf <<'CONF'
+CHECKIN=/usr/lib/wtibot/check-in
+HOST=/usr/lib/wtibot/tower-synthetic-host
+RUNNER=/usr/lib/wtibot/container-runner
+REPORTER=-
+REQUIRE_CLOCK_OUT_RECEIPT=true
+IMAGE=localhost/wtibot-worker-stand-in@sha256:7f09450e52e4d680a159e1fd1b13526042314c87d7b6f00b3d70e00dba827e45
+NETWORK=none
+MAX_AGE_SECONDS=30
+TURN_SECONDS=60
+MAX_TURNS=1
+CONF
+)
+printf '%s\n' 'Staged only. Do not start until the separate wti-bot image and runtime safety preflight passes.'

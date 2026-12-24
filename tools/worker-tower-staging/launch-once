@@ -1,0 +1,64 @@
+#!/bin/bash
+# Approved synthetic host only. This is not a provisioning or reconciliation tool.
+set -euo pipefail
+export PATH=/usr/bin:/bin LC_ALL=C
+fail() { printf 'STOP: %s\n' "$*" >&2; exit 1; }
+[[ $# == 0 && $(id -un) == wti-bot ]] || fail 'requires the wti-bot rootless identity with no arguments'
+uid=$(id -u)
+home=$(getent passwd "$uid" | cut -d: -f6)
+rt="/run/user/$uid"
+[[ -d $home && ! -L $home && $(stat -c %u -- "$home") == "$uid" ]] || fail 'invalid account home'
+[[ -d $rt && ! -L $rt && $(stat -c '%u %a' -- "$rt") == "$uid 700" ]] || fail 'invalid rootless runtime directory'
+state=/var/lib/wtibot
+for p in "$state"/tower-staging-synthetic/attempt.json "$state"/registrar/synthetic-worker.json \
+         "$state"/locks/synthetic-worker.accept; do
+    [[ ! -e $p && ! -L $p ]] || fail "already attempted or unresolved: $p"
+done
+for p in "$state"/creds/synthetic-worker "$state"/work/synthetic-worker; do
+    [[ -d $p && ! -L $p && $(stat -c '%u %a' -- "$p") == "$uid 700" && -z $(find "$p" -mindepth 1 -maxdepth 1 -print -quit) ]] ||
+        fail "nonempty or unsafe fixture folder: $p"
+done
+for p in "$state"/registrar "$state"/runs; do
+    [[ -d $p && ! -L $p && $(stat -c %u -- "$p") == "$uid" && -z $(find "$p" -mindepth 1 -maxdepth 1 -print -quit) ]] ||
+        fail "existing launcher receipts or unsafe directory: $p"
+done
+for lock in "$state"/locks/synthetic-worker.{launch,runner}.lock; do
+    [[ -f $lock && ! -L $lock && $(stat -c '%u %a %s' -- "$lock") == '0 644 0' ]] || fail "untrusted lock: $lock"
+    ( exec {probe}<"$lock" && flock -n "$probe" ) || fail "active lock: $lock"
+done
+pm() {
+    env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$home" XDG_RUNTIME_DIR="$rt" \
+      timeout -k 1s 10s /usr/bin/podman --remote=false "$@"
+}
+[[ $(pm info --format '{{.Host.Security.Rootless}}') == true ]] || fail 'runner is not using local rootless Podman'
+containers=$(pm ps -a -q) || fail 'cannot inspect local container state'
+[[ -z $containers ]] || fail 'rootless storage contains existing containers; preserve them'
+digest=sha256:7f09450e52e4d680a159e1fd1b13526042314c87d7b6f00b3d70e00dba827e45
+image="localhost/wtibot-worker-stand-in@$digest"
+pm image inspect "$image" | jq -e --arg digest "$digest" '
+    length==1 and (.[0].Digest==$digest and ((.[0].Config.Volumes//{})|length==0))
+' >/dev/null || fail 'literal approved digest absent, wrong digest, or image declares volumes'
+expected=$(cat <<CONF
+CHECKIN=/usr/lib/wtibot/check-in
+HOST=/usr/lib/wtibot/tower-synthetic-host
+RUNNER=/usr/lib/wtibot/container-runner
+REPORTER=-
+REQUIRE_CLOCK_OUT_RECEIPT=true
+IMAGE=$image
+NETWORK=none
+MAX_AGE_SECONDS=30
+TURN_SECONDS=60
+MAX_TURNS=1
+CONF
+)
+[[ $(</etc/wtibot/workers/synthetic-worker.conf) == "$expected" ]] || fail 'config differs from the fixed fixture'
+env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$home" XDG_RUNTIME_DIR="$rt" \
+    /usr/bin/wtibot-launch synthetic-worker synthetic-add || fail 'launcher failure; preserve all state and stop'
+jq -e --slurpfile host "$state/tower-staging-synthetic/attempt.json" '
+    (($host|length)==1) and ($host[0].phase=="closed") and ($host[0].cleanup=="confirmed")
+    and ($host[0].runnerExit==10) and (.agent=="synthetic-worker") and (.quest=="synthetic-add")
+    and (.runId==$host[0].runId) and (.turn==$host[0].turnId) and (.state=="done")
+' "$state/registrar/synthetic-worker.json" >/dev/null || fail 'no agreeing authoritative closed and done receipts'
+containers=$(pm ps -a -q) || fail 'cannot recheck local container state'
+[[ -z $containers ]] || fail 'container remains after synthetic turn; preserve all state'
+printf '%s\n' 'Synthetic launcher closed one credential-free attempt. Preserve receipts; do not rerun.'
