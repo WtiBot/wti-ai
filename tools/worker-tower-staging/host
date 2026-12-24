@@ -10,7 +10,7 @@ expected_user=wti-bot
 runtime_base=/run/user
 worker=synthetic-worker
 quest=synthetic-add
-revision=9cd69075e0ecd2f0c9082d30a99a8bdd2205cd80
+revision=f0d0e40cd8736b2f1ec3d1869b7ca4fa0fad6b49
 uid=$(id -u)
 fail() { printf 'Tower synthetic HOST refused: %s\n' "$1" >&2; exit 1; }
 [[ $(id -un) == "$expected_user" ]] || fail identity

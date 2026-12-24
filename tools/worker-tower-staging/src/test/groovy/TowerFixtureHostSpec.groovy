@@ -20,7 +20,7 @@ class TowerFixtureHostSpec extends Specification {
     final String run = 'synthetic-worker-20261223t190000z-0123abcd'
     final String turn = '11111111-1111-4111-8111-111111111111'
     final String otherTurn = '22222222-2222-4222-8222-222222222222'
-    final String rev = '9cd69075e0ecd2f0c9082d30a99a8bdd2205cd80'
+    final String rev = 'f0d0e40cd8736b2f1ec3d1869b7ca4fa0fad6b49'
 
     void setup() {
         user = ['id', '-un'].execute().text.trim()
