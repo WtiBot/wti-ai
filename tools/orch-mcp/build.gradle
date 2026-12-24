@@ -1,0 +1,23 @@
+plugins {
+    id 'application'
+    id 'groovy'
+}
+
+repositories { mavenCentral() }
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(17) }
+}
+
+application { mainClass = 'wti.ai.orch.mcp.OrchMcp' }
+
+dependencies {
+    implementation 'com.google.code.gson:gson:2.10.1'
+    testImplementation 'org.spockframework:spock-core:2.4-groovy-3.0'
+    testImplementation 'org.codehaus.groovy:groovy-json:3.0.25'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+    systemProperty 'orchMcp.runtimeClasspath', sourceSets.main.runtimeClasspath.asPath
+}
