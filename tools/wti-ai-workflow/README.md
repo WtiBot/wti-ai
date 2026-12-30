@@ -19,7 +19,8 @@ discovery-only stdio adapter.
 
 Create one `WorkflowMcp(enrolledSeat, verifier, lookup)` per authenticated
 connection. Call `handle(originalFrame, detachedProof)` serially. The host
-limits request size before decoding and passes the original UTF-8 text.
+checks request size and transport authentication at ingress before decoding
+and passes the original UTF-8 text.
 The library caps frames at 16,384 UTF-16 code units and nesting at 24.
 JSON-RPC IDs are strings or integers and are returned to the caller.
 A null response indicates a notification.
@@ -60,6 +61,26 @@ actions supply `state`, `observed` and `admission`. For Evidence add
 and status appear in tool content. A successful preview never writes state.
 Before applying a change the host must recheck the current authorization,
 attempt, phase, generation and evidence atomically.
+
+## Host operations
+
+Use `WorkflowMcp.withHost(enrolledSeat, verifier, host)` to opt in. The
+lookup-only constructor and the stdio adapter never expose these operations.
+
+- `workflow_apply` accepts the same actions and arguments as the preview.
+  The library passes the verified seat, parsed command and exact checked
+  snapshot to `WorkflowHost.commit` only on a valid decision. The host
+  must atomically recheck authorization and current state, deduplicate
+  retries and confirm persistence. Only a confirmed receipt adds
+  `committed: true` and the host's `lastActivityAt` to the response.
+  A missing or invalid receipt or a host exception returns JSON-RPC
+  error `-32001`. Reconcile an uncertain outcome with the host before
+  retrying. The library never repeats the call.
+- `workflow_list_ready` takes no arguments. The host returns only the
+  authenticated seat's ready attempts. The response contains an `items`
+  array of quest ID, attempt ID, generation, outcome revision and
+  `lastActivityAt`. A mismatched seat or malformed item fails the entire
+  response. Both tools report host activity times in epoch milliseconds.
 
 ## Protected outcome policy
 

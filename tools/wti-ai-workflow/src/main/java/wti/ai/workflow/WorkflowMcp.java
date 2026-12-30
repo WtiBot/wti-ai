@@ -18,8 +18,19 @@ public final class WorkflowMcp {
     private final String seat;
     private final SeatVerifier verifier;
     private final WorkflowValidation.Lookup lookup;
+    private final WorkflowHost host;
+
+    /** Explicit opt-in. Passing a host as a plain Lookup never grants additional tools. */
+    public static WorkflowMcp withHost(String seat, SeatVerifier verifier, WorkflowHost host) {
+        return new WorkflowMcp(seat, verifier, host, Objects.requireNonNull(host));
+    }
 
     public WorkflowMcp(String enrolledSeat, SeatVerifier verifier, WorkflowValidation.Lookup lookup) {
+        this(enrolledSeat, verifier, lookup, null);
+    }
+
+    private WorkflowMcp(String enrolledSeat, SeatVerifier verifier, WorkflowValidation.Lookup lookup, WorkflowHost host) {
+        this.host = host;
         if (!OutcomeV2.identifier(enrolledSeat)) throw new IllegalArgumentException("Invalid seat");
         this.seat = enrolledSeat;
         this.verifier = Objects.requireNonNull(verifier);
@@ -30,6 +41,7 @@ public final class WorkflowMcp {
         seat = null;
         verifier = null;
         lookup = null;
+        host = null;
     }
 
     static WorkflowMcp discovery() { return new WorkflowMcp(); }
@@ -108,7 +120,20 @@ public final class WorkflowMcp {
                  "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
                  "annotations":{"readOnlyHint":true,"openWorldHint":false}}]}
                 """);
-        if (seat != null) list.getAsJsonArray("tools").add(WorkflowValidation.tool());
+        JsonArray tools = list.getAsJsonArray("tools");
+        if (seat != null) tools.add(WorkflowValidation.tool());
+        if (host != null) {
+            JsonObject apply = WorkflowValidation.tool();
+            apply.addProperty("name", "workflow_apply");
+            apply.addProperty("description", "Validate and commit one action for this seat.");
+            apply.getAsJsonObject("annotations").addProperty("readOnlyHint", false);
+            tools.add(apply);
+            tools.add(literal("""
+                    {"name":"workflow_list_ready","description":"List this seat's ready attempts.",
+                     "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                     "annotations":{"readOnlyHint":true,"openWorldHint":false}}
+                    """));
+        }
         return list;
     }
 
@@ -123,7 +148,16 @@ public final class WorkflowMcp {
             status.addProperty("workflowValidation", seat != null);
             return content(id, status);
         }
-        if (seat == null || !"workflow_validate".equals(name) || args == null)
+        if (host != null && "workflow_list_ready".equals(name)) {
+            if (args != null && args.size() != 0) return error(id, -32602, "Invalid arguments");
+            try {
+                return content(id, readyItems());
+            } catch (RuntimeException unavailable) {
+                return error(id, -32001, "Workflow unavailable");
+            }
+        }
+        boolean apply = host != null && "workflow_apply".equals(name);
+        if (seat == null || (!apply && !"workflow_validate".equals(name)) || args == null)
             return error(id, -32602, "Invalid tool or arguments");
         WorkflowValidation.Command command;
         try {
@@ -132,10 +166,43 @@ public final class WorkflowMcp {
             return error(id, -32602, "Invalid arguments");
         }
         try {
-            return content(id, WorkflowValidation.check(seat, command, lookup));
+            var snapshot = lookup.resolve(seat, command.questId(), command.attemptId(), command.receiptId());
+            var decision = WorkflowValidation.check(seat, command, snapshot);
+            JsonObject result = new JsonObject();
+            result.addProperty("valid", decision.valid());
+            result.addProperty("status", decision.status());
+            if (apply && decision.valid()) {
+                var receipt = host.commit(seat, command, snapshot);
+                if (receipt == null || receipt.lastActivityAt() < 0)
+                    return error(id, -32001, "Workflow unavailable");
+                result.addProperty("committed", true);
+                result.addProperty("lastActivityAt", receipt.lastActivityAt());
+            }
+            return content(id, result);
         } catch (RuntimeException unavailable) {
             return error(id, -32001, "Workflow unavailable");
         }
+    }
+
+    private JsonObject readyItems() {
+        JsonArray items = new JsonArray();
+        for (var item : host.listReady(seat)) {
+            // Reject the whole response on a scope mismatch. Never emit partial data.
+            if (!seat.equals(item.seat()) || !OutcomeV2.identifier(item.questId())
+                    || !OutcomeV2.identifier(item.attemptId()) || item.generation() < 1
+                    || item.outcomeRev() < 1 || item.lastActivityAt() < 0)
+                throw new IllegalStateException("Invalid ready item");
+            JsonObject row = new JsonObject();
+            row.addProperty("questId", item.questId());
+            row.addProperty("attemptId", item.attemptId());
+            row.addProperty("generation", item.generation());
+            row.addProperty("outcomeRev", item.outcomeRev());
+            row.addProperty("lastActivityAt", item.lastActivityAt());
+            items.add(row);
+        }
+        JsonObject result = new JsonObject();
+        result.add("items", items);
+        return result;
     }
 
     private static JsonObject content(JsonElement id, JsonObject report) {
