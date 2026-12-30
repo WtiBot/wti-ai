@@ -240,6 +240,27 @@ class WorkflowMcpSpec extends Specification {
         calls == 0
     }
 
+    def 'malformed JSON value #value returns a parse error before proof consumption'() {
+        given:
+        def raw = '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":' + value + '}}'
+
+        expect:
+        send(raw).error.code == -32700
+        seen.empty
+
+        where:
+        value << ['TRUE', 'False', 'NULL', 'truE', /"can\'t"/]
+    }
+
+    def 'lowercase literals, numeric exponents and valid quoted text still parse'() {
+        given:
+        def values = /[true,false,null,1.5E+2,"TRUE","can't","backslash\\'","quoted \"NULL\""]/
+        def raw = '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":' + values + '}}'
+
+        expect:
+        send(raw).result == [:]
+    }
+
     def 'blocked attempts and stale proof admissions cannot be advanced'() {
         given:
         connect()

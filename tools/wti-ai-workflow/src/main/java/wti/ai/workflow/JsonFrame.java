@@ -21,13 +21,16 @@ final class JsonFrame {
     }
 
     static JsonElement parse(String line) throws IOException {
-        // The streaming reader accepts raw control characters inside quoted strings.
-        // Reject these before allowing two transports to interpret a frame differently.
+        // Gson also accepts mixed-case keywords and escaped apostrophes in strict mode.
         boolean quoted = false;
         boolean escaped = false;
         for (int i = 0; i < line.length(); i++) {
             char ch = line.charAt(i);
-            if (quoted && ch < 0x20) throw new IOException();
+            if (quoted && (ch < 0x20 || (escaped && ch == '\''))) throw new IOException();
+            if (!quoted && ch >= 'A' && ch <= 'Z') {
+                // An uppercase E can introduce a numeric exponent, as in 1.5E+2.
+                if (ch != 'E' || i == 0 || !Character.isDigit(line.charAt(i - 1))) throw new IOException();
+            }
             if (ch == '"' && !escaped) quoted = !quoted;
             escaped = !escaped && ch == '\\';
         }

@@ -58,8 +58,10 @@ actions supply `state`, `observed` and `admission`. For Evidence add
 `evidence` resolved independently from the receipt ID. See the synthetic
 `Fixtures.input()` for the full object shape. Only the validation decision
 and status appear in tool content. A successful preview never writes state.
-Before applying a change the host must recheck the current authorization,
-attempt, phase, generation and evidence atomically.
+Before applying a change, the host must atomically recheck authorization,
+attempt, phase, generation, evidence and a fresh observation of the ref and
+head. If the observed ref or head differs from the expected value, quarantine
+the outcome and leave the action unapplied.
 
 ## Protected outcome policy
 
