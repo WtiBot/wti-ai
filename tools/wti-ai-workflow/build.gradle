@@ -2,11 +2,22 @@ plugins {
     id 'java-library'
     id 'application'
     id 'groovy'
+    id 'maven-publish'
 }
 
 repositories { mavenCentral() }
 java { toolchain { languageVersion = JavaLanguageVersion.of(17) } }
 application { mainClass = 'wti.ai.workflow.WorkflowCli' }
+
+publishing {
+    publications {
+        workflow(MavenPublication) {
+            groupId = 'net.wti'
+            version = '0.1.0'
+            from components.java
+        }
+    }
+}
 
 dependencies {
     implementation 'com.google.code.gson:gson:2.10.1'
