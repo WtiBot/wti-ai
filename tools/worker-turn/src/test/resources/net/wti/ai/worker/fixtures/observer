@@ -1,0 +1,10 @@
+#!/bin/bash
+# Fake REPORTER. Records one observation line per turn; fails on purpose with reject-report.
+set -euo pipefail
+d=$(dirname "$0")
+# The gate must hand the reporter no host environment and no extra descriptor.
+[[ ! -v HOST_FIXTURE_SECRET && ! -v WTI_TEST_LOG_MCP && ! -e /proc/$$/fd/3 ]] || {
+    printf '%s leaked\n' "$1" >> "$d/reporter-leak"; exit 1; }
+IFS= read -r report
+printf '%s %s\n' "$1" "$report" >> "$d/observed"
+[[ ! -e "$d/reject-report" ]]

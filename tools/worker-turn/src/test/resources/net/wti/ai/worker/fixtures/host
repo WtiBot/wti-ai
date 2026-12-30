@@ -1,0 +1,48 @@
+#!/bin/bash
+# Fake HOST for the check-in gate. It serves a prepared snapshot, records admissions and
+# clock-outs in files next to itself, fails on purpose when a reject-* marker file exists, and
+# pauses when a slow-* marker exists.
+set -euo pipefail
+d=$(dirname "$0")
+case "$1" in
+  snapshot)
+    # Read-only: return whatever snapshot.json the test wrote for this turn.
+    cat "$d/snapshot.json"
+    ;;
+  admit)
+    # Args: admit WORKER RUN TURN REVISION SNAPSHOT_SHA256; the snapshot arrives on stdin.
+    snapshot=$(cat)
+    digest=$(printf '%s' "$snapshot" | sha256sum | cut -d ' ' -f 1)
+    test "$digest" = "$6"
+    # reject-admit: an explicit refusal receipt (admitted:false); nothing is recorded.
+    if [[ -e "$d/reject-admit" ]]; then
+        jq -n --arg w "$2" --arg r "$3" --arg t "$4" --arg rev "$5" --arg hash "$6" \
+            '{workerId:$w,runId:$r,turnId:$t,revision:$rev,snapshotSha256:$hash,admitted:false}'
+        exit 0
+    fi
+    test "$(jq -c . "$d/snapshot.json")" = "$snapshot"
+    # The fixture's successful compare/admit is the only lastSeen writer.
+    printf '%s %s\n' "$4" "$5" >> "$d/admitted"
+    # lose-receipt: admission is recorded, but the reply never arrives (uncertain for the gate).
+    if [[ -e "$d/lose-receipt" ]]; then exit 1; fi
+    # slow-admit: hold the reply after recording admission, so a test can signal the gate here.
+    if [[ -e "$d/slow-admit" ]]; then sleep 1; fi
+    jq -n --arg w "$2" --arg r "$3" --arg t "$4" --arg rev "$5" --arg hash "$6" \
+        '{workerId:$w,runId:$r,turnId:$t,revision:$rev,snapshotSha256:$hash,admitted:true}'
+    ;;
+  clock-out)
+    # Args: clock-out WORKER RUN TURN REVISION EXIT_CODE.
+    [[ ! -e "$d/reject-close" ]]
+    printf '%s %s\n' "$4" "$6" >> "$d/closed"
+    # slow-close: hold the reply after recording clock-out, so a test can signal the gate here.
+    if [[ -e "$d/slow-close" ]]; then sleep 1; fi
+    # close-receipt: reply with a clock-out receipt. The marker's content is a jq filter applied to
+    # the correctly bound receipt (empty = unchanged), so a test can mis-bind or refuse it.
+    if [[ -e "$d/close-receipt" ]]; then
+        filter=$(cat "$d/close-receipt")
+        jq -n --arg w "$2" --arg r "$3" --arg t "$4" --arg rev "$5" --argjson rc "$6" \
+            '{workerId:$w,runId:$r,turnId:$t,revision:$rev,exitCode:$rc,closed:true}' | jq -c "${filter:-.}"
+    fi
+    ;;
+  *) exit 2;;
+esac

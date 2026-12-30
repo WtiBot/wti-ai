@@ -9,4 +9,7 @@ dependencies {
 
 tasks.named('test') {
     useJUnitPlatform()
+    // The specs run copies of these scripts, so a change to them must rerun the tests.
+    inputs.files('check-in', 'container-runner', 'wtibot-launch')
+    inputs.property('logMcp', System.getenv('WTI_TEST_LOG_MCP') ?: '')
 }

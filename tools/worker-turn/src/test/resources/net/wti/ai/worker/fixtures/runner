@@ -1,0 +1,13 @@
+#!/bin/bash
+# Fake RUNNER (the worker). It proves the gate stripped the host environment and extra file
+# descriptors, records the snapshot it was given, and can overrun its deadline or exit with a set code on request.
+set -euo pipefail
+d=$(dirname "$0")
+[[ ! -v HOST_FIXTURE_SECRET && ! -v WTI_TEST_LOG_MCP && ! -e /proc/$$/fd/3 ]]
+# Written whole and renamed into place, so the spec never sees "delivered" before its line is in it
+# (a stop that lands right after the file appears would otherwise leave it empty).
+{ cat "$d/delivered" 2>/dev/null || true; jq -c .; } > "$d/delivered.$$"
+mv -f "$d/delivered.$$" "$d/delivered"
+if [[ -e "$d/deadline" ]]; then exec sleep 8; fi
+# exit-code: end with that status, as container-runner would (74 not confirmed gone, 137 KILLed).
+if [[ -e "$d/exit-code" ]]; then exit "$(<"$d/exit-code")"; fi
