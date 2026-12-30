@@ -101,6 +101,39 @@ class WorkflowHostSpec extends Specification {
         'Complete' | STARTED | [:]
     }
 
+    def 'applying the same verified receipt twice preserves the outcome and original activity'() {
+        given:
+        def data = input()
+        def args = ACTION + [action:'Evidence', receiptId:'r1']
+        long activity = TIME - 1
+        host.resolve('seat-1', 'example', 'a1', 'r1') >> { snapshot(STARTED, data, true) }
+        host.commit('seat-1', _, _) >> { seat, command, checked ->
+            assert command.receiptId() == 'r1'
+            assert command.outcomeRev() == data.state.contract.outcomeRev
+            def decision = decode(OutcomeV2.record(checked.protectedInput()))
+            if (decision.result == 'recorded') {
+                data.state = decision.state
+                activity++
+            } else {
+                assert decision.result == 'already_recorded'
+            }
+            new WorkflowHost.Receipt(activity)
+        }
+
+        when:
+        def first = report(call('workflow_apply', args))
+        def accepted = json(data.state)
+        def retry = report(call('workflow_apply', args))
+
+        then:
+        first == [valid:true, status:'valid', committed:true, lastActivityAt:TIME]
+        retry == [valid:true, status:'already_recorded', committed:true, lastActivityAt:TIME]
+        json(data.state) == accepted
+        data.state.contract.outcomeRev == ACTION.outcomeRev
+        data.state.accepted*.receiptId == ['r1']
+        activity == TIME
+    }
+
     def 'invalid requests, caller-selected scope, notifications and denied proofs never reach the host'() {
         given:
         def args = [name:'workflow_apply', arguments:ACTION + [action:'Start']]
@@ -167,7 +200,39 @@ class WorkflowHostSpec extends Specification {
         then:
         1 * host.listReady('seat-1') >> [new WorkflowHost.ReadyItem('seat-1','example','a1',2,3,TIME)]
         0 * host._
-        report(result) == [items:[ACTION + [lastActivityAt:TIME]]]
+        report(result) == [items:[ACTION + [lastActivityAt:TIME]], truncated:false]
+    }
+
+    def 'ready results preserve host order and report truncation for #count attempts'() {
+        given:
+        def rows = (0..<count).collect { new WorkflowHost.ReadyItem('seat-1','example','a' + it,2,3,TIME) }
+
+        when:
+        def result = report(call('workflow_list_ready'))
+
+        then:
+        1 * host.listReady('seat-1') >> rows
+        result.items*.attemptId == rows.take(64).collect { it.attemptId() }
+        result.truncated == truncated
+
+        where:
+        count | truncated
+        0     | false
+        64    | false
+        65    | true
+    }
+
+    def 'a scope mismatch beyond the response limit still refuses the whole list'() {
+        given:
+        def rows = (0..<64).collect { new WorkflowHost.ReadyItem('seat-1','example','a' + it,2,3,TIME) }
+        rows << new WorkflowHost.ReadyItem('other','hidden','a64',2,3,TIME)
+
+        when:
+        def result = call('workflow_list_ready')
+
+        then:
+        1 * host.listReady('seat-1') >> rows
+        result == [jsonrpc:'2.0',id:1,error:[code:-32001,message:'Workflow unavailable']]
     }
 
     def 'a malformed or out-of-scope item fails the entire list'() {

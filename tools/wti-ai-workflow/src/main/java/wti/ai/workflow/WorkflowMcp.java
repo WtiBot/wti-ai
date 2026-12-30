@@ -10,6 +10,7 @@ import java.util.Set;
  * The host owns authorization, receipt resolution and all persistence.
  */
 public final class WorkflowMcp {
+    private static final int MAX_READY_ITEMS = 64;
     private static final String PROTOCOL = "2025-11-25";
     private static final Set<String> PROTOCOLS = Set.of("2025-06-18", PROTOCOL);
     private static final Gson JSON = new GsonBuilder().serializeNulls().create();
@@ -129,10 +130,10 @@ public final class WorkflowMcp {
             apply.getAsJsonObject("annotations").addProperty("readOnlyHint", false);
             tools.add(apply);
             tools.add(literal("""
-                    {"name":"workflow_list_ready","description":"List this seat's ready attempts.",
+                    {"name":"workflow_list_ready","description":"List up to %d ready attempts for this seat. Returns truncated=true if more are available.",
                      "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
                      "annotations":{"readOnlyHint":true,"openWorldHint":false}}
-                    """));
+                    """.formatted(MAX_READY_ITEMS)));
         }
         return list;
     }
@@ -186,12 +187,18 @@ public final class WorkflowMcp {
 
     private JsonObject readyItems() {
         JsonArray items = new JsonArray();
+        boolean truncated = false;
         for (var item : host.listReady(seat)) {
             // Reject the whole response on a scope mismatch. Never emit partial data.
             if (!seat.equals(item.seat()) || !OutcomeV2.identifier(item.questId())
                     || !OutcomeV2.identifier(item.attemptId()) || item.generation() < 1
                     || item.outcomeRev() < 1 || item.lastActivityAt() < 0)
                 throw new IllegalStateException("Invalid ready item");
+            // Validate the entire host result, but only allocate rows for the bounded response.
+            if (items.size() == MAX_READY_ITEMS) {
+                truncated = true;
+                continue;
+            }
             JsonObject row = new JsonObject();
             row.addProperty("questId", item.questId());
             row.addProperty("attemptId", item.attemptId());
@@ -202,6 +209,7 @@ public final class WorkflowMcp {
         }
         JsonObject result = new JsonObject();
         result.add("items", items);
+        result.addProperty("truncated", truncated);
         return result;
     }
 

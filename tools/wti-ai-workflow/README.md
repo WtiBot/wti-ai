@@ -75,12 +75,16 @@ lookup-only constructor and the stdio adapter never expose these operations.
   `committed: true` and the host's `lastActivityAt` to the response.
   A missing or invalid receipt or a host exception returns JSON-RPC
   error `-32001`. Reconcile an uncertain outcome with the host before
-  retrying. The library never repeats the call.
+  retrying. The library never repeats the call. For an explicit Evidence
+  retry with status `already_recorded`, the host must confirm the original
+  receipt without changing the outcome revision or activity time.
 - `workflow_list_ready` takes no arguments. The host returns only the
-  authenticated seat's ready attempts. The response contains an `items`
-  array of quest ID, attempt ID, generation, outcome revision and
-  `lastActivityAt`. A mismatched seat or malformed item fails the entire
-  response. Both tools report host activity times in epoch milliseconds.
+  authenticated seat's ready attempts. The `items` array contains the first
+  64 attempts at most, in host order, with quest ID, attempt ID, generation,
+  outcome revision and `lastActivityAt`. The boolean `truncated` is true
+  only when more attempts were returned by the host. A mismatched seat or
+  malformed item anywhere in the host list fails the entire response.
+  Both tools report host activity times in epoch milliseconds.
 
 ## Protected outcome policy
 
