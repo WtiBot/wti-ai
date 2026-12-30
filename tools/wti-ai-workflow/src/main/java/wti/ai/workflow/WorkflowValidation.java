@@ -28,9 +28,12 @@ public final class WorkflowValidation {
         @Override public String toString() { return "Context[redacted]"; }
     }
 
-    enum Action { Start, Evidence, Complete, Block }
-    record Command(Action action, String questId, String attemptId, int generation,
-                   int outcomeRev, String receiptId) {}
+    public enum Action { Start, Evidence, Complete, Block }
+    /** Exactly one action. Only Evidence carries a receipt ID and only Block carries a reason. */
+    public record Command(Action action, String questId, String attemptId, int generation,
+                   int outcomeRev, String receiptId, String reason) {
+        @Override public String toString() { return "Command[" + action + "]"; }
+    }
 
     static JsonObject tool() {
         return JsonParser.parseString("""
@@ -57,16 +60,15 @@ public final class WorkflowValidation {
                 .containsAll(args.keySet()));
         require(args.has("receiptId") == (action == Action.Evidence));
         require(args.has("reason") == (action == Action.Block));
-        if (action == Action.Block) {
-            String reason = text(args.get("reason"));
+        String reason = action == Action.Block ? text(args.get("reason")) : null;
+        if (reason != null) {
             require(!reason.isBlank() && reason.codePointCount(0, reason.length()) <= 1024);
         }
         return new Command(action, id(args, "questId"), id(args, "attemptId"), positive(args, "generation"),
-                positive(args, "outcomeRev"), action == Action.Evidence ? id(args, "receiptId") : null);
+                positive(args, "outcomeRev"), action == Action.Evidence ? id(args, "receiptId") : null, reason);
     }
 
-    static JsonObject check(String seat, Command command, Lookup lookup) {
-        Context ctx = lookup.resolve(seat, command.questId(), command.attemptId(), command.receiptId());
+    static Decision check(String seat, Command command, Context ctx) {
         require(ctx != null && command.attemptId().equals(ctx.attemptId()));
         JsonObject input = parse(ctx.protectedInput());
         if (command.action() == Action.Evidence) shape(input, "state", "observed", "admission", "evidence");
@@ -78,26 +80,21 @@ public final class WorkflowValidation {
                 && command.generation() == positive(data.contract, "generation")
                 && command.generation() == positive(turn, "generation")
                 && command.outcomeRev() == positive(turn, "outcomeRev"));
-        if (!OutcomeV2.matches(data)) return report(false, "quarantined_unexpected_head");
+        if (!OutcomeV2.matches(data)) return new Decision(false, "quarantined_unexpected_head");
         Phase expected = command.action() == Action.Start ? Phase.READY : Phase.STARTED;
-        if (ctx.phase() != expected) return report(false, "wrong_phase");
+        if (ctx.phase() != expected) return new Decision(false, "wrong_phase");
         if (command.action() == Action.Complete && data.accepted.size() != data.criteria.size())
-            return report(false, "pending_evidence");
+            return new Decision(false, "pending_evidence");
         if (command.action() == Action.Evidence) {
             JsonObject evidence = object(input.get("evidence"));
             require(command.receiptId().equals(id(object(evidence.get("proof")), "receiptId")));
             String result = OutcomeV2.evaluate(input).get("result").getAsString();
             // A candidate row has only been checked. Never claim that the host persisted it.
-            if ("recorded".equals(result)) return report(true, "valid");
-            return report("already_recorded".equals(result), result);
+            if ("recorded".equals(result)) return new Decision(true, "valid");
+            return new Decision("already_recorded".equals(result), result);
         }
-        return report(true, "valid");
+        return new Decision(true, "valid");
     }
 
-    private static JsonObject report(boolean valid, String status) {
-        JsonObject response = new JsonObject();
-        response.addProperty("valid", valid);
-        response.addProperty("status", status);
-        return response;
-    }
+    record Decision(boolean valid, String status) {}
 }
