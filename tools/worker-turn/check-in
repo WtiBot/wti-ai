@@ -7,10 +7,13 @@ export PATH=/usr/bin:/bin LC_ALL=C
 
 bad_configuration() { printf "%s\n" "Invalid trusted worker-turn configuration." >&2; exit 2; }
 usage() {
-    printf '%s\n' 'Usage: check-in HOST RUNNER REPORTER|- WORKER RUN TURN REVISION MAX_AGE_SECONDS TURN_SECONDS'
+    printf '%s\n' 'Usage: check-in HOST RUNNER REPORTER|- WORKER RUN TURN REVISION MAX_AGE_SECONDS TURN_SECONDS [--outcome-v2]'
 }
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
-if (( $# != 9 )); then usage >&2; exit 2; fi
+outcome_version=1
+if (( $# == 10 )) && [[ ${10} == --outcome-v2 ]]; then
+    outcome_version=2
+elif (( $# != 9 )); then usage >&2; exit 2; fi
 host=$1 runner=$2 reporter=$3 worker=$4 run=$5 turn=$6 revision=$7 max_age=$8 turn_seconds=$9
 id='^[a-z0-9][a-z0-9._:-]{0,127}$'
 uuid='^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
@@ -39,34 +42,64 @@ observation() {
 blocked() { observation "$1"; exit 75; }
 call_host() { timeout -k 1s 3s "$host" "$@" 2>/dev/null; }
 
+# Keep v1 snapshot matching unchanged; v2 uses the protected policy's exact
+# identifiers, turn pins and scalar quest membership before admission.
+jq_library=() jq_import=''
+jq_schema='
+    def key: type == "string" and test($id);
+    def turn_identity: true;
+    def assignment: object(["questId","ownerId","summary","state"]);
+    def assigned_quest($assigned):
+        .questId as $quest | $assigned | index($quest) != null;
+'
+if (( outcome_version == 2 )); then
+    module_dir=$(dirname -- "$(readlink -f -- "$0")")
+    module="$module_dir/outcome-v2.jq"
+    [[ -f $module && ! -L $module && -O $module ]] || bad_configuration
+    module_mode=$(stat -Lc '%a' -- "$module") || bad_configuration
+    (( (8#$module_mode & 022) == 0 )) || bad_configuration
+    jq_library=(-L "$module_dir")
+    jq_import='include "outcome-v2";'
+    jq_schema='
+        def key: ident;
+        def turn_identity:
+            (.workerId|ident) and (.runId|ident) and (.turnId|turn_uuid) and (.revision|hex40);
+        def assignment:
+            object(["questId","ownerId","summary","state","outcome"]) and (.outcome|outcome_contract);
+        def assigned_quest($assigned):
+            .questId as $quest | ($quest|ident) and any($assigned[]; . == $quest);
+    '
+fi
+
 # Snapshot is read-only. Only the subsequent compare-and-admit may reset lastSeen.
 if ! raw=$(call_host snapshot "$worker" "$run" "$turn" "$revision" | head -c 262145) \
     || (( ${#raw} > 262144 )); then
     blocked 'blocked: check-in unavailable'
 fi
 now=$(date +%s)
-if ! snapshot=$(jq -cse \
+if ! snapshot=$(jq "${jq_library[@]}" -cse --argjson outcomeVersion "$outcome_version" \
     --arg worker "$worker" --arg run "$run" --arg turn "$turn" --arg rev "$revision" --arg id "$id" \
-    --argjson now "$now" --argjson max "$max_age" '
+    --argjson now "$now" --argjson max "$max_age" "$jq_import"'
     def object($ks): type == "object" and keys == ($ks|sort);
-    def key: type == "string" and test($id);
+    '"$jq_schema"'
     def text: type == "string" and length > 0 and utf8bytelength <= 4096;
     def list: type == "array" and length <= 128;
     def distinct: length == (unique|length);
     if length == 1 then .[0] else empty end
     | select(object(["version","workerId","runId","turnId","revision","checkedAt",
                      "messages","assignments","waitingOnMe"]))
-    | select(.version == 1 and .workerId == $worker and .runId == $run and .turnId == $turn and .revision == $rev)
+    | select(.version == $outcomeVersion and turn_identity
+        and .workerId == $worker and .runId == $run and .turnId == $turn and .revision == $rev)
     | select(.checkedAt | type == "number" and . == floor and . <= $now and . >= $now - $max)
     | select(.messages | list and all(.[]; object(["id","recipientId","body"])
         and (.id|key) and .recipientId == $worker and (.body|text)) and (map(.id)|distinct))
-    | select(.assignments | list and all(.[]; object(["questId","ownerId","summary","state"])
+    | select(.assignments | list and all(.[]; assignment
         and (.questId|key) and .ownerId == $worker and (.summary|text) and (.state|key))
         and (map(.questId)|distinct))
     | (.assignments|map(.questId)) as $assigned
     | select(.waitingOnMe | list and all(.[]; object(["questId","ownerId","waitingAgentId"])
         and .ownerId == $worker and (.waitingAgentId|key) and .waitingAgentId != $worker
-        and (.questId as $quest | $assigned | index($quest) != null))
+        and assigned_quest($assigned))
         and (map([.questId,.waitingAgentId])|distinct))
     ' <<<"$raw" 2>/dev/null); then
     blocked 'blocked: check-in stale, incomplete, or out of scope'
